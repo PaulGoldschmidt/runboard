@@ -6,28 +6,31 @@ on:
   pull_request:
     branches: ["main"]
 
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep in sync with appstore.yml. Xcode 27.1+ is needed for the iPhone Duo
+  # APIs and for the app to use iPhone Duo's full screen; the macos-26 images
+  # only carry Xcode 26.
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
 jobs:
   test:
-    runs-on: macos-latest
+    runs-on: xcode-27
+    timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Run tests
         run: |
-          # Runner images change their preinstalled simulators, so pick any
-          # available iPhone instead of hardcoding a model name.
-          UDID=$(xcrun simctl list devices available | grep iPhone | grep -oE '[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}' | head -1)
-          if [ -z "$UDID" ]; then
-            echo "no iPhone simulator available on this runner"
-            xcrun simctl list devices available
-            exit 1
-          fi
-          xcrun simctl list devices available | grep "$UDID"
+          xcodebuild -version
+          UDID=$(scripts/ci/newest-iphone-simulator.sh)
           xcodebuild test \
             -project runboard/runboard.xcodeproj \
             -scheme runboard \
             -destination "platform=iOS Simulator,id=$UDID" \
             -only-testing:runboardTests \
             CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            'ASSETCATALOG_COMPILER_APPICON_NAME='
+            CODE_SIGNING_REQUIRED=NO

@@ -18,7 +18,11 @@ env:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: xcode-27
+    env:
+      # Keep in sync with tests.yml. Builds from Xcode 26 and earlier don't extend
+      # under iPhone Duo's status bar and cameras, and lack the iOS 27.1 APIs.
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 60
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -29,7 +33,9 @@ jobs:
       - name: Pick version and build number
         id: version
         run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
+          # Only a pushed release tag ships its own version: "Run workflow"
+          # started on a tag (e.g. v1.0.4-rc2) still makes a TestFlight build.
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
             # TestFlight builds are the next patch after the highest release tag (highest pbxproj value before the first tag)
@@ -37,6 +43,7 @@ jobs:
             [ -n "$LATEST" ] || LATEST=$(grep -oE 'MARKETING_VERSION = [0-9.]+' "$PROJECT/project.pbxproj" | cut -d' ' -f3 | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
             VERSION=$(echo "$LATEST" | awk -F. '{print $1"."$2"."$3+1}')
           fi
+          echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "invalid version '$VERSION'"; exit 1; }
           # UTC date.time (20261219.143552): unique and always increasing, so no App Store Connect lookup or locking
           T=$(date -u +%Y%m%d%H%M%S)
           BUILD="${T:0:8}.$((10#${T:8}))"
@@ -46,9 +53,8 @@ jobs:
 
       - name: Test
         run: |
-          # any available iPhone: runner images change their preinstalled simulator models
-          UDID=$(xcrun simctl list devices available | grep iPhone | grep -oE '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}' | head -1)
-          [ -n "$UDID" ] || { xcrun simctl list devices available; exit 1; }
+          xcodebuild -version
+          UDID=$(scripts/ci/newest-iphone-simulator.sh)
           xcodebuild test -project "$PROJECT" -scheme "$SCHEME" -destination "platform=iOS Simulator,id=$UDID" -only-testing:"$UNIT_TESTS" -quiet \
             CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
 
@@ -99,7 +105,7 @@ jobs:
   # Linux on purpose: this job mostly waits for Apple to process the build, and macOS minutes cost more.
   submit:
     needs: build
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
