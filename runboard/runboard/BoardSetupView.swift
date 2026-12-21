@@ -77,6 +77,9 @@ struct BoardSetupView: View {
                         logo
                         Spacer(minLength: 0)
                     }
+                    if let notice = appState.cloudKit.removalNotice, createdCode == nil {
+                        removalBanner(notice)
+                    }
                     formContent
                     Spacer(minLength: 0)
                 }
@@ -87,6 +90,44 @@ struct BoardSetupView: View {
             .scrollDismissesKeyboard(.interactively)
             .scrollBounceBehavior(.basedOnSize)
         }
+    }
+
+    /// Tells a member who was dropped from their board why they're back here.
+    private func removalBanner(_ notice: RemovalNotice) -> some View {
+        let removed = notice.reason == .removedByCreator
+        return VStack(spacing: 10) {
+            Text(removed ? "REMOVED FROM BOARD \(notice.boardCode)" : "BOARD \(notice.boardCode) IS GONE")
+                .font(Theme.caption)
+                .foregroundStyle(Color.orange)
+                .tracking(1)
+                .multilineTextAlignment(.center)
+                .accessibilityAddTraits(.isHeader)
+            Text(removed
+                 ? "The board's creator removed you, so your runs are no longer shared there. Create or join another board."
+                 : "This board no longer exists, so your runs are no longer shared. Create or join another board.")
+                .font(Theme.caption)
+                .foregroundStyle(Theme.dimText)
+                .multilineTextAlignment(.center)
+            Button {
+                withAnimation { appState.cloudKit.dismissRemovalNotice() }
+            } label: {
+                Text("OK")
+                    .font(Theme.caption)
+                    .tracking(2)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 8)
+                    .background(Theme.cardBackground)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.cardBorder, lineWidth: 1))
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(16)
+        .background(Color.orange.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.orange.opacity(0.35), lineWidth: 1))
+        .transition(.opacity)
     }
 
     @ViewBuilder

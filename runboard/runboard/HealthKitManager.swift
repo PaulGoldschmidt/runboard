@@ -26,6 +26,9 @@ final class HealthKitManager {
     /// sync layer can stamp a push with the week the data belongs to even if
     /// the push itself lands after a week rollover.
     private(set) var lastDistanceWeekStart: Date?
+    /// Totals for each of the last `historyWeeks` weeks (oldest first) from
+    /// the last successful read; empty when that read found no runs at all.
+    private(set) var recentWeeks: [WeeklySnapshot] = []
 
     private let store = HKHealthStore()
 
@@ -128,12 +131,16 @@ final class HealthKitManager {
 
         // ISO week (Monday start) to match the board's week model everywhere
         // else; Calendar.current would start the week on Sunday in some locales.
-        guard let weekInterval = Calendar(identifier: .iso8601).dateInterval(of: .weekOfYear, for: Date()) else {
+        let calendar = Calendar(identifier: .iso8601)
+        guard let weekInterval = calendar.dateInterval(of: .weekOfYear, for: Date()),
+              let windowStart = calendar.date(byAdding: .weekOfYear, value: -(Self.historyWeeks - 1), to: weekInterval.start) else {
             return false
         }
 
+        // One query for the whole history window: this week's total plus
+        // fresh totals for past weeks, so a deleted run also leaves the chart.
         let predicate = HKQuery.predicateForSamples(
-            withStart: weekInterval.start,
+            withStart: windowStart,
             end: weekInterval.end,
             options: .strictStartDate
         )
@@ -161,13 +168,53 @@ final class HealthKitManager {
             SyncLog.hk.error("workout query failed — keeping previous value: \(error.localizedDescription, privacy: .public)")
             return false
         case .success(let workouts):
-            let totalMeters = workouts.compactMap { workout in
-                workout.totalDistance?.doubleValue(for: .meter())
-            }.reduce(0, +)
-            weeklyRunningKilometers = totalMeters / 1000.0
+            var metersByWeek: [Date: Double] = [:]
+            for workout in workouts {
+                guard let start = calendar.dateInterval(of: .weekOfYear, for: workout.startDate)?.start else { continue }
+                metersByWeek[start, default: 0] += workout.totalDistance?.doubleValue(for: .meter()) ?? 0
+            }
+            weeklyRunningKilometers = (metersByWeek[weekInterval.start] ?? 0) / 1000.0
             lastDistanceWeekStart = weekInterval.start
+            recentWeeks = Self.weeklyTotals(
+                metersByWeek: metersByWeek,
+                from: windowStart,
+                through: weekInterval.start,
+                foundAnyRuns: !workouts.isEmpty,
+                calendar: calendar
+            )
             return true
         }
+    }
+
+    /// Weeks of history the sync keeps correcting (the history holds 52).
+    static let historyWeeks = 52
+
+    /// One snapshot per week in the window, 0 km for weeks without runs, so
+    /// a week whose runs were all deleted drops to 0 as well. Empty when the
+    /// whole window has no runs: HealthKit reports revoked read access as "no
+    /// data", which must not wipe a member's history.
+    nonisolated static func weeklyTotals(
+        metersByWeek: [Date: Double],
+        from windowStart: Date,
+        through lastWeekStart: Date,
+        foundAnyRuns: Bool,
+        calendar: Calendar,
+        timeZone: TimeZone = .current
+    ) -> [WeeklySnapshot] {
+        guard foundAnyRuns else { return [] }
+        var weeks: [WeeklySnapshot] = []
+        var cursor = windowStart
+        while cursor <= lastWeekStart {
+            weeks.append(WeeklySnapshot(
+                weekStart: cursor,
+                weeklyKilometers: (metersByWeek[cursor] ?? 0) / 1000.0,
+                vo2Max: nil,
+                timeZone: timeZone.identifier
+            ))
+            guard let next = calendar.date(byAdding: .weekOfYear, value: 1, to: cursor) else { break }
+            cursor = next
+        }
+        return weeks
     }
 
     @discardableResult

@@ -23,6 +23,11 @@ final class CloudKitManager {
     var isLoading = false
     var hasFetched = false
     var errorMessage: String?
+    /// Set when this device finds it is no longer on its board (the creator
+    /// removed it, or the board is gone). Shown on the setup screen until
+    /// dismissed; persisted so a removal found by a background sync is shown
+    /// at the next launch.
+    var removalNotice: RemovalNotice?
 
     @ObservationIgnored private var isLeaving = false
 
@@ -36,6 +41,7 @@ final class CloudKitManager {
         currentBoardCode = SharedDataStore.boardCode
         myRecordName = SharedDataStore.myRecordName
         myDisplayName = SharedDataStore.displayName
+        removalNotice = SharedDataStore.removalNotice
         // Show the last known board on the first frame instead of a spinner;
         // hasFetched stays false until a live fetch lands.
         if currentBoardCode != nil {
@@ -80,6 +86,7 @@ final class CloudKitManager {
         // Start the dashboard from a loading state, not a previous board.
         members = []
         hasFetched = false
+        dismissRemovalNotice()
         currentBoardCode = code
         myRecordName = memberID.recordName
         myDisplayName = displayName
@@ -133,6 +140,7 @@ final class CloudKitManager {
 
         members = []
         hasFetched = false
+        dismissRemovalNotice()
         currentBoardCode = upperCode
         myRecordName = memberID.recordName
         myDisplayName = displayName
@@ -140,6 +148,8 @@ final class CloudKitManager {
     }
 
     func fetchBoardMembers() async {
+        // The background sync runs its own instance; pick up a removal it found.
+        if adoptRemovalFromStore() { return }
         guard let code = currentBoardCode else { return }
 
         isLoading = true
@@ -161,6 +171,13 @@ final class CloudKitManager {
             // Don't resurrect a board that was left while this was in flight.
             guard isStillOnBoard(code) else { return }
 
+            // The board loaded fine but no longer lists us: the creator
+            // removed this member. Stop syncing to it and say so.
+            if let me = myRecordName, !board.memberRecordNames.contains(me) {
+                handleRemoval(from: code, reason: .removedByCreator)
+                return
+            }
+
             boardCreatorName = board.creatorName
             boardCreatorRecordName = board.creatorRecordName
             boardCreatedDate = board.createdDate
@@ -177,6 +194,12 @@ final class CloudKitManager {
             errorMessage = nil
         } catch {
             guard isStillOnBoard(code) else { return }
+            // Only a definite "no such board" ends membership; offline,
+            // throttled or signed-out errors never do.
+            if let ckError = error as? CKError, ckError.code == .unknownItem {
+                handleRemoval(from: code, reason: .boardDeleted)
+                return
+            }
             SyncLog.cloudkit.error("fetchBoardMembers failed: \(error.localizedDescription, privacy: .public)")
             errorMessage = "Could not load board."
             members = SharedDataStore.loadCachedMembers()
@@ -189,7 +212,46 @@ final class CloudKitManager {
         currentBoardCode == code && SharedDataStore.boardCode == code
     }
 
-    func updateMyStats(vo2Max: Double?, weeklyKilometers: Double, weekStart: Date? = nil) async throws {
+    // MARK: - Removal
+
+    /// Ends membership locally after the board dropped this member: clears
+    /// the board (so no instance uploads to it again), the cache, the widget
+    /// and pending retries, and records a notice for the setup screen.
+    private func handleRemoval(from code: String, reason: RemovalNotice.Reason) {
+        // Our own leave also drops us from the list before it clears state.
+        guard !isLeaving, SharedDataStore.leavingBoardCode != code else { return }
+        SyncLog.cloudkit.info("no longer on board \(code, privacy: .public): \(reason.rawValue, privacy: .public)")
+        let notice = RemovalNotice(boardCode: code, reason: reason, date: Date())
+        SharedDataStore.removalNotice = notice
+        removalNotice = notice
+        clearLocalBoard()
+        Task { await RetryQueue.shared.clear() }
+    }
+
+    /// True when another instance already found that this board dropped us.
+    private func adoptRemovalFromStore() -> Bool {
+        guard let code = currentBoardCode,
+              SharedDataStore.boardCode == nil,
+              let notice = SharedDataStore.removalNotice,
+              notice.boardCode == code else { return false }
+        removalNotice = notice
+        clearLocalBoard()
+        return true
+    }
+
+    func dismissRemovalNotice() {
+        removalNotice = nil
+        SharedDataStore.removalNotice = nil
+    }
+
+    /// - Parameter recomputedWeeks: fresh HealthKit totals for past weeks, to
+    ///   correct weeks already in the history (deleted or edited runs).
+    func updateMyStats(
+        vo2Max: Double?,
+        weeklyKilometers: Double,
+        weekStart: Date? = nil,
+        recomputedWeeks: [WeeklySnapshot] = []
+    ) async throws {
         guard let recordName = myRecordName else { return }
         let recordID = CKRecord.ID(recordName: recordName)
         // Callers pass the week the kilometers were actually summed over, so a
@@ -202,7 +264,8 @@ final class CloudKitManager {
                     to: record,
                     vo2Max: vo2Max,
                     weeklyKilometers: weeklyKilometers,
-                    weekStart: weekStart
+                    weekStart: weekStart,
+                    recomputedWeeks: recomputedWeeks
                 )
             }
             errorMessage = nil
@@ -272,7 +335,9 @@ final class CloudKitManager {
         to record: CKRecord,
         vo2Max: Double?,
         weeklyKilometers: Double,
-        weekStart: Date
+        weekStart: Date,
+        timeZone: TimeZone = .current,
+        recomputedWeeks: [WeeklySnapshot] = []
     ) {
         // nil means "no VO2 reading this cycle", never "delete": a failed or
         // empty HealthKit read must not wipe the last known server value.
@@ -283,30 +348,56 @@ final class CloudKitManager {
         record[RecordField.lastUpdated] = Date()
 
         var history = Self.decodeHistoryRaw(record)
-        let incoming = WeeklySnapshot(weekStart: weekStart, weeklyKilometers: weeklyKilometers, vo2Max: vo2Max)
-        history = Self.mergeHistory(history, with: incoming)
+        // The sender's time zone rides along with the week, so viewers in
+        // other zones can tell when this week ends on the sender's clock.
+        let incoming = WeeklySnapshot(
+            weekStart: weekStart,
+            weeklyKilometers: weeklyKilometers,
+            vo2Max: vo2Max,
+            timeZone: timeZone.identifier
+        )
+        history = Self.mergeHistory(history, with: incoming, recomputed: recomputedWeeks)
 
         if let data = try? JSONEncoder().encode(history), let json = String(data: data, encoding: .utf8) {
             record[RecordField.statsHistory] = json
         }
     }
 
-    /// Union by `weekStart`. For the incoming week, take `max(weeklyKilometers)` across client & server
-    /// (weekly distance is monotonic within an open week), and prefer a non-nil incoming vo2Max.
-    /// Sorted descending by weekStart, capped to the most recent 52 entries.
-    nonisolated static func mergeHistory(_ existing: [WeeklySnapshot], with incoming: WeeklySnapshot) -> [WeeklySnapshot] {
-        var byWeek: [Date: WeeklySnapshot] = [:]
-        for snap in existing { byWeek[snap.weekStart] = snap }
-
-        if let current = byWeek[incoming.weekStart] {
-            byWeek[incoming.weekStart] = WeeklySnapshot(
-                weekStart: incoming.weekStart,
-                weeklyKilometers: max(current.weeklyKilometers, incoming.weeklyKilometers),
-                vo2Max: incoming.vo2Max ?? current.vo2Max
-            )
-        } else {
-            byWeek[incoming.weekStart] = incoming
+    /// Merges by week (`WeekKey`, so a week written from two time zones is
+    /// still one week). The incoming week replaces the stored one: a member
+    /// record has a single writer, its member's own device, whose HealthKit
+    /// total is authoritative, so deleting a run lowers the week again.
+    /// `recomputed` carries that device's fresh totals for past weeks; they
+    /// correct weeks already in the history (deleted or edited runs) but never
+    /// add weeks, so a chart doesn't suddenly backfill a year. VO2 Max is kept
+    /// unless the incoming week brings a reading. Newest first, at most 52.
+    nonisolated static func mergeHistory(
+        _ existing: [WeeklySnapshot],
+        with incoming: WeeklySnapshot,
+        recomputed: [WeeklySnapshot] = []
+    ) -> [WeeklySnapshot] {
+        var byWeek: [WeekKey: WeeklySnapshot] = [:]
+        for snap in existing {
+            guard let other = byWeek[snap.weekKey] else {
+                byWeek[snap.weekKey] = snap
+                continue
+            }
+            // Older versions keyed weeks by exact date, so travel could store
+            // one week twice; keep the fuller entry.
+            var kept = snap.weeklyKilometers >= other.weeklyKilometers ? snap : other
+            kept.vo2Max = kept.vo2Max ?? snap.vo2Max ?? other.vo2Max
+            byWeek[snap.weekKey] = kept
         }
+
+        for fresh in recomputed where fresh.weekKey != incoming.weekKey {
+            guard var stored = byWeek[fresh.weekKey] else { continue }
+            stored.weeklyKilometers = fresh.weeklyKilometers
+            byWeek[fresh.weekKey] = stored
+        }
+
+        var current = incoming
+        current.vo2Max = incoming.vo2Max ?? byWeek[incoming.weekKey]?.vo2Max
+        byWeek[incoming.weekKey] = current
 
         let sorted = byWeek.values.sorted { $0.weekStart > $1.weekStart }
         return Array(sorted.prefix(52))
@@ -329,6 +420,9 @@ final class CloudKitManager {
         defer { isLeaving = false }
 
         if let code = currentBoardCode, let recordName = myRecordName {
+            // The background sync must not mistake our own leave for removal.
+            SharedDataStore.leavingBoardCode = code
+            defer { SharedDataStore.leavingBoardCode = nil }
             do {
                 try await removeMemberFromBoard(memberRecordName: recordName, boardCode: code)
             } catch {
@@ -337,6 +431,12 @@ final class CloudKitManager {
             }
         }
 
+        clearLocalBoard()
+        dismissRemovalNotice()
+    }
+
+    /// Forgets the board on this device: identity, cache and widget.
+    private func clearLocalBoard() {
         currentBoardCode = nil
         myRecordName = nil
         myDisplayName = nil

@@ -8,10 +8,53 @@
 import Foundation
 
 nonisolated struct WeeklySnapshot: Codable, Equatable, Identifiable {
+    /// Monday 00:00 of the week, in the sender's time zone at the time.
     let weekStart: Date
     var weeklyKilometers: Double
     var vo2Max: Double?
+    /// The sender's time zone identifier when this week was written. Lets
+    /// every viewer judge "is this still their week" by the sender's clock.
+    /// nil for weeks written by app versions before 1.0.5.
+    var timeZone: String? = nil
     var id: Date { weekStart }
+
+    var weekKey: WeekKey { WeekKey(weekStart: weekStart) }
+}
+
+/// An ISO week (year + week number), the same whichever time zone its start
+/// was computed in.
+nonisolated struct WeekKey: Hashable, Comparable, Sendable {
+    let year: Int
+    let week: Int
+
+    private static let utcCalendar: Calendar = {
+        var calendar = Calendar(identifier: .iso8601)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        return calendar
+    }()
+
+    /// The week that starts at `weekStart` (Monday 00:00 in any time zone).
+    /// Midweek of every zone's week (UTC-12 to UTC+14) falls in the same
+    /// UTC ISO week, so starts from different zones get the same key.
+    init(weekStart: Date) {
+        let midweek = weekStart.addingTimeInterval(3.5 * 86_400)
+        let components = Self.utcCalendar.dateComponents([.yearForWeekOfYear, .weekOfYear], from: midweek)
+        year = components.yearForWeekOfYear ?? 0
+        week = components.weekOfYear ?? 0
+    }
+
+    /// The week `date` falls in, by the clock of `timeZone`.
+    init(containing date: Date, in timeZone: TimeZone) {
+        var calendar = Calendar(identifier: .iso8601)
+        calendar.timeZone = timeZone
+        let components = calendar.dateComponents([.yearForWeekOfYear, .weekOfYear], from: date)
+        year = components.yearForWeekOfYear ?? 0
+        week = components.weekOfYear ?? 0
+    }
+
+    static func < (a: WeekKey, b: WeekKey) -> Bool {
+        (a.year, a.week) < (b.year, b.week)
+    }
 }
 
 nonisolated struct BoardMember: Identifiable, Codable, Equatable {
@@ -133,14 +176,25 @@ nonisolated extension BoardMember {
 
 nonisolated extension BoardMember {
     /// Kilometers to show for the running week. `weeklyKilometers` is whatever
-    /// this member's own device last pushed; a push from before the current ISO
-    /// week is last week's total, so it counts as 0 until they sync again.
+    /// this member's own device last pushed, for the week of their newest
+    /// history entry. It counts while that is still the current week by the
+    /// sender's own clock (so a friend in another time zone keeps their total
+    /// until their Monday, not the viewer's), and as 0 once their week is over
+    /// until they sync again.
     func currentWeekKilometers(asOf now: Date = Date()) -> Double {
-        lastUpdated >= Self.weekStart(containing: now) ? weeklyKilometers : 0
+        if let latest = statsHistory.max(by: { $0.weekStart < $1.weekStart }),
+           let identifier = latest.timeZone,
+           let senderZone = TimeZone(identifier: identifier) {
+            return latest.weekKey == WeekKey(containing: now, in: senderZone) ? weeklyKilometers : 0
+        }
+        // Records from app versions that didn't store the sender's time zone:
+        // judge by the viewer's week.
+        return lastUpdated >= Self.weekStart(containing: now) ? weeklyKilometers : 0
     }
 
-    static func weekStart(containing date: Date) -> Date {
-        let calendar = Calendar(identifier: .iso8601)
+    static func weekStart(containing date: Date, in timeZone: TimeZone = .current) -> Date {
+        var calendar = Calendar(identifier: .iso8601)
+        calendar.timeZone = timeZone
         let components = calendar.dateComponents([.yearForWeekOfYear, .weekOfYear], from: date)
         return calendar.date(from: components) ?? date
     }

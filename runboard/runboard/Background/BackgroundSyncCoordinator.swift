@@ -232,10 +232,17 @@ final class BackgroundSyncCoordinator {
         let weekStart = healthKit.lastDistanceWeekStart ?? CloudKitManager.currentWeekStart()
 
         do {
-            try await cloudKit.updateMyStats(vo2Max: vo2, weeklyKilometers: km, weekStart: weekStart)
+            try await cloudKit.updateMyStats(
+                vo2Max: vo2,
+                weeklyKilometers: km,
+                weekStart: weekStart,
+                recomputedWeeks: healthKit.recentWeeks
+            )
             await RetryQueue.shared.clear()
             lastSyncAt = Date()
             // Reloads widget timelines itself, and only when the board changed.
+            // Also where a removal from the board is noticed: it clears the
+            // board from the shared store, so no later cycle uploads again.
             if !Task.isCancelled {
                 await cloudKit.fetchBoardMembers()
             }

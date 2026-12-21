@@ -22,8 +22,10 @@ All data flows through Apple CloudKit (public database) and Apple HealthKit. The
 ## Features
 
 - **Weekly leaderboard** ranked by distance (km) or VO2 Max, with pull-to-refresh; tied values share a rank
+- **Fair weeks across time zones** -- each runner's week ends at their own Monday midnight, not the viewer's
+- **Accurate history** -- every sync re-reads the past weeks from Apple Health, so a deleted or edited run also corrects the chart
 - **Adaptive layout** -- one column on iPhone and iPhone Duo's outer display; leaderboard and history side by side on iPhone Duo's inner display, split around the fold when it is partially open
-- **Board management** -- create, join via code, leave, or remove members (creator only)
+- **Board management** -- create, join via code, leave, or remove members (creator only); a removed member is told and stops syncing to the board
 - **Historical stats chart** -- line graph of weekly snapshots across all members
 - **Home screen widgets** -- small (top 3), medium (top 5), and large (top 8) sizes, configurable between distance and VO2 Max
 - **Offline support** -- cached member data via App Groups shared between app and widget
