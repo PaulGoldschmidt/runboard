@@ -83,6 +83,20 @@ open runboard/runboard.xcodeproj
 
 The CloudKit container ID is `iCloud.p3g3.runboard` and the App Group is `group.p3g3.runboard`, both referenced in `SharedDataStore.swift`.
 
+## Releasing
+
+GitHub Actions (`.github/workflows/appstore.yml`) owns versions and build
+numbers; the values in the Xcode project are only what local builds show.
+
+- TestFlight: "Run workflow" on the App Store workflow in the Actions tab (or
+  `gh workflow run appstore.yml`) runs the unit tests and uploads a build,
+  versioned one patch above the latest release tag.
+- App Store: pushing a tag `vX.Y.Z` ships that version. The build is
+  submitted for review and released on approval. What's New is the tag's
+  message (`git tag -a v1.0.5 -m "..."`) or the GitHub Release text
+  (`gh release create v1.0.5 --notes "..."`), else a generic line. It is
+  plain text, so skip Markdown.
+
 ## Data model
 
 Two CloudKit record types:
