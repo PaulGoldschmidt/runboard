@@ -7,14 +7,26 @@
 
 import WidgetKit
 import CloudKit
+import SwiftUI
 
 struct RunboardEntry: TimelineEntry {
     let date: Date
+    /// Every cached member, unranked. Inactive members are filtered out of
+    /// `ranked` but still count for colour slots, matching the app.
     let members: [BoardMember]
     let boardCode: String?
-    let myRecordName: String?
     let statType: WidgetStatType
     let isPlaceholder: Bool
+
+    /// Ranked as of the entry's date, so an entry at the week boundary shows
+    /// the reset board.
+    var ranked: [RankedMember] {
+        members.activeMembers(asOf: date).ranked(by: statType.statType, asOf: date)
+    }
+
+    var memberColors: [String: Color] {
+        Theme.memberColors(for: members)
+    }
 }
 
 struct RunboardTimelineProvider: AppIntentTimelineProvider {
@@ -25,39 +37,51 @@ struct RunboardTimelineProvider: AppIntentTimelineProvider {
             date: .now,
             members: Self.placeholderMembers,
             boardCode: "ABC123",
-            myRecordName: nil,
             statType: .weeklyKm,
             isPlaceholder: true
         )
     }
 
     func snapshot(for configuration: RunboardWidgetIntent, in context: Context) async -> RunboardEntry {
-        let members = sortedMembers(for: configuration.statType)
+        // The widget gallery shows sample data rather than "open app" to
+        // people who haven't joined a board yet.
+        if context.isPreview && SharedDataStore.boardCode == nil {
+            return RunboardEntry(
+                date: .now,
+                members: Self.placeholderMembers,
+                boardCode: "ABC123",
+                statType: configuration.statType,
+                isPlaceholder: false
+            )
+        }
         return RunboardEntry(
             date: .now,
-            members: members,
+            members: SharedDataStore.loadCachedMembers(),
             boardCode: SharedDataStore.boardCode,
-            myRecordName: SharedDataStore.myRecordName,
             statType: configuration.statType,
             isPlaceholder: false
         )
     }
 
     func timeline(for configuration: RunboardWidgetIntent, in context: Context) async -> Timeline<RunboardEntry> {
-        let fetched = await fetchMembers()
-        let sorted = Self.sorted(fetched, by: configuration.statType)
+        let members = await fetchMembers()
+        let now = Date.now
+        let boardCode = SharedDataStore.boardCode
 
-        let entry = RunboardEntry(
-            date: .now,
-            members: sorted,
-            boardCode: SharedDataStore.boardCode,
-            myRecordName: SharedDataStore.myRecordName,
-            statType: configuration.statType,
-            isPlaceholder: false
-        )
+        func entry(at date: Date) -> RunboardEntry {
+            RunboardEntry(date: date, members: members, boardCode: boardCode, statType: configuration.statType, isPlaceholder: false)
+        }
 
-        let nextUpdate = Calendar.current.date(byAdding: .minute, value: 30, to: .now)!
-        return Timeline(entries: [entry], policy: .after(nextUpdate))
+        var entries = [entry(at: now)]
+        let nextUpdate = Calendar.current.date(byAdding: .minute, value: 30, to: now)!
+        // Weekly km reset at the ISO week start; show that without waiting
+        // for the next reload.
+        let weekStart = BoardMember.weekStart(containing: now)
+        if let nextWeekStart = Calendar(identifier: .iso8601).date(byAdding: .weekOfYear, value: 1, to: weekStart),
+           nextWeekStart > now && nextWeekStart < nextUpdate {
+            entries.append(entry(at: nextWeekStart))
+        }
+        return Timeline(entries: entries, policy: .after(nextUpdate))
     }
 
     // MARK: - CloudKit Fetch
@@ -67,57 +91,23 @@ struct RunboardTimelineProvider: AppIntentTimelineProvider {
             return SharedDataStore.loadCachedMembers()
         }
 
-        let db = container.publicCloudDatabase
-        let boardID = CKRecord.ID(recordName: code)
-
         do {
-            let boardRecord = try await db.record(for: boardID)
-            let memberNames = (boardRecord["memberRecordNames"] as? [String]) ?? []
-            let memberIDs = memberNames.map { CKRecord.ID(recordName: $0) }
-            let myRecordName = SharedDataStore.myRecordName
-
-            let members: [BoardMember] = await withTaskGroup(of: BoardMember?.self) { group in
-                for memberID in memberIDs {
-                    group.addTask {
-                        guard let record = try? await db.record(for: memberID) else { return nil }
-                        let history = [WeeklySnapshot].decodedHistory(fromJSON: record["statsHistory"] as? String)
-                        return BoardMember(
-                            id: memberID.recordName,
-                            displayName: record["displayName"] as? String ?? "Unknown",
-                            vo2Max: record["vo2Max"] as? Double,
-                            weeklyKilometers: record["weeklyKilometers"] as? Double ?? 0.0,
-                            lastUpdated: record["lastUpdated"] as? Date ?? Date(),
-                            isCurrentUser: memberID.recordName == myRecordName,
-                            statsHistory: history
-                        )
-                    }
-                }
-                var results: [BoardMember] = []
-                for await member in group {
-                    if let member { results.append(member) }
-                }
-                return results
-            }
-
-            let deduped = members.deduplicatedByNameAndStats().map { $0.backfillingVo2FromHistory() }
-            SharedDataStore.cacheMembers(deduped)
-            return deduped
+            // Same batched fetch as the app: a transient error keeps the
+            // cache instead of caching a board that is missing members.
+            let board = try await BoardMemberFetcher.fetchBoard(
+                code: code,
+                currentRecordName: SharedDataStore.myRecordName,
+                database: container.publicCloudDatabase
+            )
+            let members = board.members
+                .deduplicatedByNameAndStats()
+                .map { $0.backfillingVo2FromHistory() }
+            // The user may have left or switched boards while this ran.
+            guard SharedDataStore.boardCode == code else { return SharedDataStore.loadCachedMembers() }
+            SharedDataStore.cacheMembers(members)
+            return members
         } catch {
             return SharedDataStore.loadCachedMembers()
-        }
-    }
-
-    private func sortedMembers(for statType: WidgetStatType) -> [BoardMember] {
-        Self.sorted(SharedDataStore.loadCachedMembers(), by: statType)
-    }
-
-    private static func sorted(_ members: [BoardMember], by statType: WidgetStatType) -> [BoardMember] {
-        let active = members.activeMembers()
-        switch statType {
-        case .weeklyKm:
-            return active.sorted { $0.currentWeekKilometers() > $1.currentWeekKilometers() }
-        case .vo2Max:
-            return active.sorted { ($0.vo2Max ?? -1) > ($1.vo2Max ?? -1) }
         }
     }
 

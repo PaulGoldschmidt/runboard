@@ -10,21 +10,22 @@ import WidgetKit
 
 // MARK: - Leaderboard Slice
 
-private struct LeaderboardRow: Identifiable {
-    let rank: Int
-    let member: BoardMember
-    var id: String { member.id }
-}
-
-/// Returns up to `limit` rows with real positional ranks. If the current user is outside the
+/// Returns up to `limit` rows with their real ranks. If the current user is outside the
 /// top `limit`, the last slot is replaced with the user's own row so they always see themselves.
-private func leaderboardRows(from members: [BoardMember], limit: Int) -> [LeaderboardRow] {
-    let ranked = members.enumerated().map { LeaderboardRow(rank: $0.offset + 1, member: $0.element) }
+private func leaderboardRows(from ranked: [RankedMember], limit: Int) -> [RankedMember] {
     guard ranked.count > limit else { return ranked }
     let top = Array(ranked.prefix(limit))
     if top.contains(where: { $0.member.isCurrentUser }) { return top }
     guard let me = ranked.first(where: { $0.member.isCurrentUser }) else { return top }
     return Array(ranked.prefix(limit - 1)) + [me]
+}
+
+private func rowAccessibilityLabel(_ row: RankedMember, statType: WidgetStatType) -> String {
+    var parts = ["Rank \(row.rank)", row.member.displayName]
+    if row.member.isCurrentUser { parts.append("you") }
+    if row.isLeader { parts.append("leader") }
+    parts.append(row.value == nil ? "no data" : "\(statType.formattedValue(row.value)) \(statType.shortLabel)")
+    return parts.joined(separator: ", ")
 }
 
 // MARK: - Entry View Router
@@ -86,10 +87,13 @@ struct SmallWidgetView: View {
             }
             .padding(.bottom, 8)
 
-            let rows = leaderboardRows(from: entry.members, limit: 5)
+            let rows = leaderboardRows(from: entry.ranked, limit: 5)
+            let colors = entry.memberColors
             VStack(spacing: 6) {
                 ForEach(rows) { row in
-                    smallMemberRow(rank: row.rank, member: row.member)
+                    smallMemberRow(row, color: colors[row.id] ?? Theme.dimText)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(rowAccessibilityLabel(row, statType: entry.statType))
                 }
             }
 
@@ -98,12 +102,14 @@ struct SmallWidgetView: View {
         .redacted(reason: entry.isPlaceholder ? .placeholder : [])
     }
 
-    private func smallMemberRow(rank: Int, member: BoardMember) -> some View {
-        HStack(spacing: 6) {
-            Text("\(rank)")
+    private func smallMemberRow(_ row: RankedMember, color: Color) -> some View {
+        let member = row.member
+        return HStack(spacing: 6) {
+            Text("\(row.rank)")
                 .font(Theme.font(14))
-                .foregroundStyle(Theme.chartColor(forRank: rank))
-                .frame(width: 16, alignment: .leading)
+                .foregroundStyle(color)
+                .fixedSize()
+                .frame(minWidth: 16, alignment: .leading)
 
             Text(member.displayName.uppercased())
                 .font(Theme.font(11))
@@ -111,7 +117,7 @@ struct SmallWidgetView: View {
                 .tracking(0.5)
                 .lineLimit(1)
 
-            if rank == 1 {
+            if row.isLeader {
                 Image("Trophy")
                     .resizable()
                     .scaledToFit()
@@ -120,7 +126,7 @@ struct SmallWidgetView: View {
 
             Spacer(minLength: 0)
 
-            Text(entry.statType.formattedValue(for: member, compact: true))
+            Text(entry.statType.formattedValue(row.value, compact: true))
                 .font(Theme.font(12))
                 .foregroundStyle(.white)
         }
@@ -154,10 +160,13 @@ struct MediumWidgetView: View {
             .padding(.horizontal, 6)
             .padding(.bottom, 8)
 
-            let rows = leaderboardRows(from: entry.members, limit: 5)
+            let rows = leaderboardRows(from: entry.ranked, limit: 5)
+            let colors = entry.memberColors
             VStack(spacing: 5) {
                 ForEach(rows) { row in
-                    mediumMemberRow(rank: row.rank, member: row.member)
+                    mediumMemberRow(row, color: colors[row.id] ?? Theme.dimText)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(rowAccessibilityLabel(row, statType: entry.statType))
                 }
             }
 
@@ -166,12 +175,14 @@ struct MediumWidgetView: View {
         .redacted(reason: entry.isPlaceholder ? .placeholder : [])
     }
 
-    private func mediumMemberRow(rank: Int, member: BoardMember) -> some View {
-        HStack(spacing: 8) {
-            Text("\(rank)")
+    private func mediumMemberRow(_ row: RankedMember, color: Color) -> some View {
+        let member = row.member
+        return HStack(spacing: 8) {
+            Text("\(row.rank)")
                 .font(Theme.font(13))
-                .foregroundStyle(Theme.chartColor(forRank: rank))
-                .frame(width: 18, alignment: .leading)
+                .foregroundStyle(color)
+                .fixedSize()
+                .frame(minWidth: 18, alignment: .leading)
 
             Text(member.displayName.uppercased())
                 .font(Theme.font(12))
@@ -179,7 +190,7 @@ struct MediumWidgetView: View {
                 .tracking(0.5)
                 .lineLimit(1)
 
-            if rank == 1 {
+            if row.isLeader {
                 Image("Trophy")
                     .resizable()
                     .scaledToFit()
@@ -195,7 +206,7 @@ struct MediumWidgetView: View {
 
             Spacer(minLength: 0)
 
-            Text(entry.statType.formattedValue(for: member))
+            Text(entry.statType.formattedValue(row.value))
                 .font(Theme.font(13))
                 .foregroundStyle(.white)
 
@@ -247,10 +258,13 @@ struct LargeWidgetView: View {
             }
             .padding(.bottom, 12)
 
-            let rows = leaderboardRows(from: entry.members, limit: 8)
+            let rows = leaderboardRows(from: entry.ranked, limit: 8)
+            let colors = entry.memberColors
             VStack(spacing: 6) {
                 ForEach(rows) { row in
-                    largeMemberCard(rank: row.rank, member: row.member)
+                    largeMemberCard(row, color: colors[row.id] ?? Theme.dimText)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(rowAccessibilityLabel(row, statType: entry.statType))
                 }
             }
 
@@ -259,12 +273,14 @@ struct LargeWidgetView: View {
         .redacted(reason: entry.isPlaceholder ? .placeholder : [])
     }
 
-    private func largeMemberCard(rank: Int, member: BoardMember) -> some View {
-        HStack(spacing: 10) {
-            Text("\(rank)")
+    private func largeMemberCard(_ row: RankedMember, color: Color) -> some View {
+        let member = row.member
+        return HStack(spacing: 10) {
+            Text("\(row.rank)")
                 .font(Theme.font(16))
-                .foregroundStyle(Theme.chartColor(forRank: rank))
-                .frame(width: 24, alignment: .leading)
+                .foregroundStyle(color)
+                .fixedSize()
+                .frame(minWidth: 24, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
@@ -274,7 +290,7 @@ struct LargeWidgetView: View {
                         .tracking(0.5)
                         .lineLimit(1)
 
-                    if rank == 1 {
+                    if row.isLeader {
                         Image("Trophy")
                             .resizable()
                             .scaledToFit()
@@ -293,7 +309,7 @@ struct LargeWidgetView: View {
             Spacer(minLength: 0)
 
             VStack(alignment: .trailing, spacing: 1) {
-                Text(entry.statType.formattedValue(for: member))
+                Text(entry.statType.formattedValue(row.value))
                     .font(Theme.font(15))
                     .foregroundStyle(.white)
                 Text(entry.statType.unitLabel)
@@ -325,7 +341,6 @@ struct LargeWidgetView: View {
         date: .now,
         members: RunboardTimelineProvider.placeholderMembers,
         boardCode: "ABC123",
-        myRecordName: "1",
         statType: .weeklyKm,
         isPlaceholder: false
     )
@@ -338,7 +353,6 @@ struct LargeWidgetView: View {
         date: .now,
         members: RunboardTimelineProvider.placeholderMembers,
         boardCode: "ABC123",
-        myRecordName: "1",
         statType: .weeklyKm,
         isPlaceholder: false
     )
@@ -351,7 +365,6 @@ struct LargeWidgetView: View {
         date: .now,
         members: RunboardTimelineProvider.placeholderMembers,
         boardCode: "ABC123",
-        myRecordName: "1",
         statType: .weeklyKm,
         isPlaceholder: false
     )

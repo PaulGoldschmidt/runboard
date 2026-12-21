@@ -9,57 +9,100 @@ import SwiftUI
 
 struct BoardSetupView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Binding var isPresentingNewBoard: Bool
     @State private var displayName = ""
     @State private var joinCode = ""
     @State private var mode: Mode = .none
     @State private var createdCode: String?
     @State private var isLoading = false
     @State private var errorMessage: String?
+    @FocusState private var focusedField: Field?
 
     enum Mode {
         case none, create, join
+    }
+
+    enum Field {
+        case code, name
     }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            VStack(spacing: 32) {
-                Spacer()
-
-                // Logo area
-                VStack(spacing: 8) {
-                    Text("RUNBOARD")
-                        .font(Theme.title)
-                        .foregroundStyle(Theme.accent)
-                        .tracking(4)
-
-                    Text("COMPETE WITH FRIENDS")
-                        .font(Theme.caption)
-                        .foregroundStyle(Theme.dimText)
-                        .tracking(2)
+            switch ScreenLayout(horizontal: horizontalSizeClass, vertical: verticalSizeClass) {
+            case .split:
+                // Wide window (iPhone Duo open): brand on one side, form on
+                // the other, each kept on its own side of the fold.
+                TwoPaneLayout(horizontalRatio: 0.5, verticalRatio: 0.4) {
+                    logo
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } secondary: {
+                    scrollingForm(showsLogo: false)
                 }
-
-                Spacer()
-
-                if let createdCode {
-                    boardCreatedView(code: createdCode)
-                } else {
-                    switch mode {
-                    case .none:
-                        modeSelectionView
-                    case .create:
-                        createBoardView
-                    case .join:
-                        joinBoardView
-                    }
-                }
-
-                Spacer()
+            case .stacked, .scrolling:
+                scrollingForm(showsLogo: true)
             }
-            .padding(24)
         }
         .preferredColorScheme(.dark)
+    }
+
+    private var logo: some View {
+        VStack(spacing: 8) {
+            Text("RUNBOARD")
+                .font(Theme.title)
+                .foregroundStyle(Theme.accent)
+                .tracking(4)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .accessibilityAddTraits(.isHeader)
+
+            Text("COMPETE WITH FRIENDS")
+                .font(Theme.caption)
+                .foregroundStyle(Theme.dimText)
+                .tracking(2)
+        }
+    }
+
+    /// Scrolls so the fields and buttons stay reachable with the keyboard up,
+    /// in landscape and at large text sizes; centred while everything fits.
+    private func scrollingForm(showsLogo: Bool) -> some View {
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 32) {
+                    Spacer(minLength: 0)
+                    if showsLogo {
+                        logo
+                        Spacer(minLength: 0)
+                    }
+                    formContent
+                    Spacer(minLength: 0)
+                }
+                .padding(24)
+                .frame(maxWidth: Theme.formWidth)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    @ViewBuilder
+    private var formContent: some View {
+        if let createdCode {
+            boardCreatedView(code: createdCode)
+        } else {
+            switch mode {
+            case .none:
+                modeSelectionView
+            case .create:
+                createBoardView
+            case .join:
+                joinBoardView
+            }
+        }
     }
 
     // MARK: - Mode Selection
@@ -119,11 +162,16 @@ struct BoardSetupView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.words)
+                .textContentType(.givenName)
+                .focused($focusedField, equals: .name)
+                .submitLabel(.go)
+                .onSubmit { if canCreate { Task { await createBoard() } } }
 
             if let errorMessage {
                 Text(errorMessage)
                     .font(Theme.caption)
                     .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
             }
 
             Button {
@@ -141,11 +189,11 @@ struct BoardSetupView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 16)
-                .background(displayName.isEmpty ? Theme.dimText : Theme.accent)
+                .background(canCreate ? Theme.accent : Theme.dimText)
                 .foregroundStyle(.black)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
             }
-            .disabled(displayName.isEmpty || isLoading)
+            .disabled(!canCreate || isLoading)
 
             backButton
         }
@@ -173,9 +221,14 @@ struct BoardSetupView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.characters)
+                .focused($focusedField, equals: .code)
+                .submitLabel(.next)
+                .onSubmit { focusedField = .name }
                 .onChange(of: joinCode) { _, newValue in
-                    joinCode = String(newValue.prefix(6)).uppercased()
+                    let cleaned = String(newValue.filter { !$0.isWhitespace }.prefix(6)).uppercased()
+                    if cleaned != newValue { joinCode = cleaned }
                 }
+                .accessibilityLabel("Board code")
 
             Text("YOUR NAME")
                 .font(Theme.caption)
@@ -194,11 +247,16 @@ struct BoardSetupView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.words)
+                .textContentType(.givenName)
+                .focused($focusedField, equals: .name)
+                .submitLabel(.join)
+                .onSubmit { if canJoin { Task { await joinBoard() } } }
 
             if let errorMessage {
                 Text(errorMessage)
                     .font(Theme.caption)
                     .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
             }
 
             Button {
@@ -239,6 +297,10 @@ struct BoardSetupView: View {
                 .font(Theme.font(48))
                 .foregroundStyle(Theme.accent)
                 .tracking(8)
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+                .textSelection(.enabled)
+                .accessibilityLabel("Board code \(code.map(String.init).joined(separator: " "))")
 
             Text("Share this code with your friends so they can join your board.")
                 .font(Theme.caption)
@@ -261,8 +323,8 @@ struct BoardSetupView: View {
             }
 
             Button {
-                // Transition to dashboard
-                createdCode = nil
+                // Hand over to the dashboard (ContentView gates on this).
+                isPresentingNewBoard = false
             } label: {
                 Text("CONTINUE")
                     .font(Theme.headline)
@@ -289,32 +351,53 @@ struct BoardSetupView: View {
                 .font(Theme.caption)
                 .foregroundStyle(Theme.dimText)
                 .tracking(2)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 12)
+                .contentShape(Rectangle())
         }
     }
 
+    private var trimmedName: String {
+        displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canCreate: Bool {
+        !trimmedName.isEmpty
+    }
+
     private var canJoin: Bool {
-        joinCode.count == 6 && !displayName.isEmpty
+        joinCode.count == 6 && !trimmedName.isEmpty
     }
 
     private func createBoard() async {
+        guard canCreate, !isLoading else { return }
+        focusedField = nil
         isLoading = true
         errorMessage = nil
+        // Keep this screen up through the board-code handover below.
+        isPresentingNewBoard = true
         do {
-            try await appState.cloudKit.createBoard(displayName: displayName)
+            try await appState.cloudKit.createBoard(displayName: trimmedName)
             createdCode = appState.cloudKit.currentBoardCode
+        } catch let error as BoardError {
+            isPresentingNewBoard = false
+            errorMessage = error.localizedDescription
         } catch {
+            isPresentingNewBoard = false
             errorMessage = "Failed to create board. Check your connection."
         }
         isLoading = false
     }
 
     private func joinBoard() async {
+        guard canJoin, !isLoading else { return }
+        focusedField = nil
         isLoading = true
         errorMessage = nil
         do {
-            try await appState.cloudKit.joinBoard(code: joinCode, displayName: displayName)
-        } catch is BoardError {
-            errorMessage = "No board found with that code."
+            try await appState.cloudKit.joinBoard(code: joinCode, displayName: trimmedName)
+        } catch let error as BoardError {
+            errorMessage = error.localizedDescription
         } catch {
             errorMessage = "Failed to join board. Check your connection."
         }
@@ -323,6 +406,6 @@ struct BoardSetupView: View {
 }
 
 #Preview {
-    BoardSetupView()
+    BoardSetupView(isPresentingNewBoard: .constant(false))
         .environment(AppState())
 }

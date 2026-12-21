@@ -10,8 +10,23 @@ import SwiftUI
 enum Theme {
     static let fontName = "GeistPixel-Circle"
 
+    /// The pixel font at `size`, scaled with Dynamic Type along the curve of
+    /// the closest system text style, so a 36pt title doesn't grow as fast as
+    /// body text and overflow its header at accessibility sizes.
     static func font(_ size: CGFloat) -> Font {
-        .custom(fontName, size: size)
+        .custom(fontName, size: size, relativeTo: textStyle(forSize: size))
+    }
+
+    static func textStyle(forSize size: CGFloat) -> Font.TextStyle {
+        switch size {
+        case 30...: return .largeTitle
+        case 24..<30: return .title2
+        case 19..<24: return .title3
+        case 16..<19: return .body
+        case 14..<16: return .subheadline
+        case 12..<14: return .caption
+        default: return .caption2
+        }
     }
 
     static let title = font(36)
@@ -49,4 +64,16 @@ enum Theme {
     static func chartColor(forRank rank: Int) -> Color {
         chartColor(forIndex: rank - 1)
     }
+
+    /// One colour per member, matching the chart line and legend everywhere.
+    static func memberColors(for members: [BoardMember]) -> [String: Color] {
+        members.colorSlots().mapValues { chartColor(forIndex: $0) }
+    }
+
+    // MARK: - Layout
+
+    /// Readable line length for single-column content on wide windows.
+    static let readableWidth: CGFloat = 640
+    /// Width of form-style content (setup, settings).
+    static let formWidth: CGFloat = 460
 }
