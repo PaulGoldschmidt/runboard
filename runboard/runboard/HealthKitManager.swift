@@ -26,8 +26,9 @@ final class HealthKitManager {
     /// sync layer can stamp a push with the week the data belongs to even if
     /// the push itself lands after a week rollover.
     private(set) var lastDistanceWeekStart: Date?
-    /// Totals for each of the last `historyWeeks` weeks (oldest first) from
-    /// the last successful read; empty when that read found no runs at all.
+    /// Totals for each of the last `WeeklySnapshot.historyLimit` weeks (oldest
+    /// first) from the last read that included history; empty otherwise, or
+    /// when that read found no runs at all.
     private(set) var recentWeeks: [WeeklySnapshot] = []
 
     private let store = HKHealthStore()
@@ -48,13 +49,7 @@ final class HealthKitManager {
             status = .authorized
         } catch {
             status = .denied
-            return
         }
-
-        // On first launch the coordinator held off on background delivery and
-        // observer queries until the prompt was answered; set them up now.
-        // Idempotent on every later launch.
-        await BackgroundSyncCoordinator.shared.setUpHealthKitObservation()
     }
 
     private static let readTypes: Set<HKObjectType> = [
@@ -125,20 +120,22 @@ final class HealthKitManager {
         }
     }
 
+    /// Reads this week's running distance. With `includeHistory`, the same
+    /// query covers the last `WeeklySnapshot.historyLimit` weeks and fills
+    /// `recentWeeks`, so a deleted run also leaves the chart.
     @discardableResult
-    func fetchWeeklyRunningDistance() async -> Bool {
+    func fetchWeeklyRunningDistance(includeHistory: Bool = false) async -> Bool {
         guard isAvailable else { return false }
 
         // ISO week (Monday start) to match the board's week model everywhere
         // else; Calendar.current would start the week on Sunday in some locales.
         let calendar = Calendar(identifier: .iso8601)
+        let weeksBack = includeHistory ? WeeklySnapshot.historyLimit - 1 : 0
         guard let weekInterval = calendar.dateInterval(of: .weekOfYear, for: Date()),
-              let windowStart = calendar.date(byAdding: .weekOfYear, value: -(Self.historyWeeks - 1), to: weekInterval.start) else {
+              let windowStart = calendar.date(byAdding: .weekOfYear, value: -weeksBack, to: weekInterval.start) else {
             return false
         }
 
-        // One query for the whole history window: this week's total plus
-        // fresh totals for past weeks, so a deleted run also leaves the chart.
         let predicate = HKQuery.predicateForSamples(
             withStart: windowStart,
             end: weekInterval.end,
@@ -175,19 +172,18 @@ final class HealthKitManager {
             }
             weeklyRunningKilometers = (metersByWeek[weekInterval.start] ?? 0) / 1000.0
             lastDistanceWeekStart = weekInterval.start
-            recentWeeks = Self.weeklyTotals(
-                metersByWeek: metersByWeek,
-                from: windowStart,
-                through: weekInterval.start,
-                foundAnyRuns: !workouts.isEmpty,
-                calendar: calendar
-            )
+            recentWeeks = includeHistory
+                ? Self.weeklyTotals(
+                    metersByWeek: metersByWeek,
+                    from: windowStart,
+                    through: weekInterval.start,
+                    foundAnyRuns: !workouts.isEmpty,
+                    calendar: calendar
+                )
+                : []
             return true
         }
     }
-
-    /// Weeks of history the sync keeps correcting (the history holds 52).
-    static let historyWeeks = 52
 
     /// One snapshot per week in the window, 0 km for weeks without runs, so
     /// a week whose runs were all deleted drops to 0 as well. Empty when the
@@ -198,10 +194,10 @@ final class HealthKitManager {
         from windowStart: Date,
         through lastWeekStart: Date,
         foundAnyRuns: Bool,
-        calendar: Calendar,
-        timeZone: TimeZone = .current
+        calendar: Calendar
     ) -> [WeeklySnapshot] {
         guard foundAnyRuns else { return [] }
+        let zone = TimeZone.current.identifier
         var weeks: [WeeklySnapshot] = []
         var cursor = windowStart
         while cursor <= lastWeekStart {
@@ -209,7 +205,7 @@ final class HealthKitManager {
                 weekStart: cursor,
                 weeklyKilometers: (metersByWeek[cursor] ?? 0) / 1000.0,
                 vo2Max: nil,
-                timeZone: timeZone.identifier
+                timeZone: zone
             ))
             guard let next = calendar.date(byAdding: .weekOfYear, value: 1, to: cursor) else { break }
             cursor = next
@@ -218,9 +214,9 @@ final class HealthKitManager {
     }
 
     @discardableResult
-    func refreshAll() async -> RefreshOutcome {
+    func refreshAll(includeHistory: Bool = false) async -> RefreshOutcome {
         async let vo2 = fetchLatestVO2Max()
-        async let distance = fetchWeeklyRunningDistance()
+        async let distance = fetchWeeklyRunningDistance(includeHistory: includeHistory)
         return await RefreshOutcome(vo2Succeeded: vo2, distanceSucceeded: distance)
     }
 
@@ -256,30 +252,37 @@ final class HealthKitManager {
     /// Runs an anchored query against the given sample type. Returns the new anchor.
     /// Used by the background coordinator — we don't need the sample payloads, just
     /// the anchor advance. The UI-facing weekly sum is re-aggregated separately.
-    func advanceAnchor(for type: HKSampleType, from anchorData: Data?) async throws -> Data {
-        guard isAvailable else { return anchorData ?? Data() }
+    /// Advances the anchored query for `type` and reports whether anything
+    /// was deleted or dated before `cutoff`, i.e. whether past weeks changed.
+    func advanceAnchor(
+        for type: HKSampleType,
+        from anchorData: Data?,
+        changesBefore cutoff: Date
+    ) async throws -> (anchorData: Data, changedBeforeCutoff: Bool) {
+        guard isAvailable else { return (anchorData ?? Data(), false) }
 
         let previousAnchor: HKQueryAnchor? = anchorData.flatMap {
             try? NSKeyedUnarchiver.unarchivedObject(ofClass: HKQueryAnchor.self, from: $0)
         }
 
-        let newAnchor: HKQueryAnchor = try await withCheckedThrowingContinuation { continuation in
+        let (newAnchor, changed): (HKQueryAnchor, Bool) = try await withCheckedThrowingContinuation { continuation in
             let query = HKAnchoredObjectQuery(
                 type: type,
                 predicate: nil,
                 anchor: previousAnchor,
                 limit: HKObjectQueryNoLimit
-            ) { _, _, _, returnedAnchor, error in
+            ) { _, samples, deleted, returnedAnchor, error in
                 if let error {
                     continuation.resume(throwing: error)
                 } else {
-                    continuation.resume(returning: returnedAnchor ?? HKQueryAnchor(fromValue: 0))
+                    let changed = !(deleted ?? []).isEmpty || (samples ?? []).contains { $0.startDate < cutoff }
+                    continuation.resume(returning: (returnedAnchor ?? HKQueryAnchor(fromValue: 0), changed))
                 }
             }
             store.execute(query)
         }
 
-        return try NSKeyedArchiver.archivedData(withRootObject: newAnchor, requiringSecureCoding: true)
+        return (try NSKeyedArchiver.archivedData(withRootObject: newAnchor, requiringSecureCoding: true), changed)
     }
 
     /// Attaches an observer query for each observed type. The `handler` is invoked on a

@@ -12,7 +12,7 @@
 import SwiftUI
 
 /// How a screen arranges its content for the current window.
-enum ScreenLayout: Equatable {
+nonisolated enum ScreenLayout: Equatable {
     /// Compact width, regular height: a phone in portrait, iPhone Duo closed.
     case stacked
     /// Compact height: any phone in landscape, including iPhone Duo closed.
@@ -52,21 +52,17 @@ struct TwoPaneLayout<Primary: View, Secondary: View>: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
-        if #available(iOS 27.1, *) {
-            if verticalSizeClass == .regular {
-                ArrangementView {
-                    primary
-                        .splitArrangementLayoutRatio(
-                            idealHorizontal: horizontalRatio,
-                            idealVertical: verticalRatio
-                        )
-                } secondary: {
-                    secondary
-                }
-                .arrangementViewStyle(.split)
-            } else {
-                fallback
+        if #available(iOS 27.1, *), verticalSizeClass == .regular {
+            ArrangementView {
+                primary
+                    .splitArrangementLayoutRatio(
+                        idealHorizontal: horizontalRatio,
+                        idealVertical: verticalRatio
+                    )
+            } secondary: {
+                secondary
             }
+            .arrangementViewStyle(.split)
         } else {
             fallback
         }

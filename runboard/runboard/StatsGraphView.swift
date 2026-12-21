@@ -14,40 +14,29 @@ struct StatsGraphView: View {
     let memberColors: [String: Color]
     /// Fixed chart height; nil lets the chart fill the space it is offered
     /// (the insights pane of the two-pane layout).
-    var chartHeight: CGFloat? = 200
+    var chartHeight: CGFloat? = nil
 
     /// Whether any member has enough history for this stat to draw a line.
     static func hasData(members: [BoardMember], statType: StatType) -> Bool {
         members.contains { member in
-            member.statsHistory.lazy.filter { Self.value(of: $0, for: statType) != nil }.prefix(2).count == 2
+            member.statsHistory.lazy.filter { statType.value(for: $0) != nil }.prefix(2).count == 2
         }
     }
 
     var body: some View {
-        let data = chartData
+        let (data, pointsPerMember) = chartData
         VStack(spacing: 8) {
-            chart(data)
-            legend(memberIDs: Set(data.map(\.memberID)))
+            chart(data, pointsPerMember: pointsPerMember)
+            legend(memberIDs: Set(pointsPerMember.keys))
         }
         .padding(16)
-        .background(Theme.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(Theme.cardBorder, lineWidth: 1)
-        )
+        .cardStyle()
     }
 
     // MARK: - Chart
 
-    private var yLabel: String {
-        statType == .weeklyKm ? "KM" : "VO2"
-    }
-
-    private func chart(_ data: [ChartPoint]) -> some View {
-        // Members with a single week have no line to draw; give every point
-        // a symbol only then, so a lone week is still visible.
-        let singlePointMembers = Dictionary(grouping: data, by: \.memberID).filter { $0.value.count == 1 }.keys
+    private func chart(_ data: [ChartPoint], pointsPerMember: [String: Int]) -> some View {
+        let yLabel = statType.shortLabel
         return Chart(data) { point in
             LineMark(
                 x: .value("Week", point.weekStart),
@@ -59,12 +48,14 @@ struct StatsGraphView: View {
             .interpolationMethod(.monotone)
             .lineStyle(StrokeStyle(lineWidth: 2))
             .symbol {
-                if singlePointMembers.contains(point.memberID) {
+                // A member with a single week has no line to draw; give that
+                // point a symbol so it is still visible.
+                if pointsPerMember[point.memberID] == 1 {
                     Circle().fill(point.color).frame(width: 6, height: 6)
                 }
             }
             .accessibilityLabel(point.memberName)
-            .accessibilityValue("\(point.value.formatted(.number.precision(.fractionLength(1)))) \(yLabel)")
+            .accessibilityValue("\(statType.formatted(point.value)) \(yLabel)")
         }
         // Distance starts at zero; VO2 Max (roughly 30-60) would otherwise be
         // squashed into the top band of the chart.
@@ -88,8 +79,7 @@ struct StatsGraphView: View {
             }
         }
         .chartLegend(.hidden)
-        .frame(height: chartHeight)
-        .frame(minHeight: chartHeight == nil ? 180 : nil, maxHeight: chartHeight == nil ? .infinity : nil)
+        .frame(minHeight: chartHeight ?? 180, maxHeight: chartHeight ?? .infinity)
         // New identity per stat type: crossfade between the two datasets
         // instead of morphing one into the other.
         .id(statType)
@@ -131,28 +121,26 @@ struct StatsGraphView: View {
         memberColors[member.id] ?? Theme.dimText
     }
 
-    private static func value(of snapshot: WeeklySnapshot, for statType: StatType) -> Double? {
-        switch statType {
-        case .weeklyKm: return snapshot.weeklyKilometers
-        case .vo2Max: return snapshot.vo2Max
-        }
-    }
-
-    private var chartData: [ChartPoint] {
-        members.flatMap { member in
+    /// The points to plot, and how many each member has.
+    private var chartData: (points: [ChartPoint], pointsPerMember: [String: Int]) {
+        var points: [ChartPoint] = []
+        var pointsPerMember: [String: Int] = [:]
+        for member in members {
             let color = color(for: member)
-            return member.statsHistory.compactMap { snapshot -> ChartPoint? in
-                guard let v = Self.value(of: snapshot, for: statType) else { return nil }
-                return ChartPoint(
+            for snapshot in member.statsHistory {
+                guard let value = statType.value(for: snapshot) else { continue }
+                points.append(ChartPoint(
                     id: "\(member.id)_\(snapshot.weekStart.timeIntervalSince1970)",
                     weekStart: snapshot.weekStart,
-                    value: v,
+                    value: value,
                     memberID: member.id,
                     memberName: member.displayName,
                     color: color
-                )
+                ))
+                pointsPerMember[member.id, default: 0] += 1
             }
         }
+        return (points, pointsPerMember)
     }
 }
 

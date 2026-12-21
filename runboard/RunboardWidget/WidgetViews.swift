@@ -20,12 +20,40 @@ private func leaderboardRows(from ranked: [RankedMember], limit: Int) -> [Ranked
     return Array(ranked.prefix(limit - 1)) + [me]
 }
 
-private func rowAccessibilityLabel(_ row: RankedMember, statType: WidgetStatType) -> String {
-    var parts = ["Rank \(row.rank)", row.member.displayName]
-    if row.member.isCurrentUser { parts.append("you") }
-    if row.isLeader { parts.append("leader") }
-    parts.append(row.value == nil ? "no data" : "\(statType.formattedValue(row.value)) \(statType.shortLabel)")
-    return parts.joined(separator: ", ")
+/// The top `limit` rows of the entry, each read by VoiceOver as one phrase,
+/// with the member's chart colour handed to `row`.
+private struct LeaderboardRows<Row: View>: View {
+    let entry: RunboardEntry
+    let limit: Int
+    let spacing: CGFloat
+    @ViewBuilder let row: (RankedMember, Color) -> Row
+
+    var body: some View {
+        let colors = entry.memberColors
+        VStack(spacing: spacing) {
+            ForEach(leaderboardRows(from: entry.ranked, limit: limit)) { ranked in
+                row(ranked, colors[ranked.id] ?? Theme.dimText)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(ranked.accessibilityLabel(stat: entry.statType.statType))
+            }
+        }
+    }
+}
+
+/// A row's rank number, in the member's colour; widens for two digits.
+private struct RankText: View {
+    let rank: Int
+    let color: Color
+    let size: CGFloat
+    let minWidth: CGFloat
+
+    var body: some View {
+        Text("\(rank)")
+            .font(Theme.font(size))
+            .foregroundStyle(color)
+            .fixedSize()
+            .frame(minWidth: minWidth, alignment: .leading)
+    }
 }
 
 // MARK: - Entry View Router
@@ -87,14 +115,8 @@ struct SmallWidgetView: View {
             }
             .padding(.bottom, 8)
 
-            let rows = leaderboardRows(from: entry.ranked, limit: 5)
-            let colors = entry.memberColors
-            VStack(spacing: 6) {
-                ForEach(rows) { row in
-                    smallMemberRow(row, color: colors[row.id] ?? Theme.dimText)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(rowAccessibilityLabel(row, statType: entry.statType))
-                }
+            LeaderboardRows(entry: entry, limit: 5, spacing: 6) { row, color in
+                smallMemberRow(row, color: color)
             }
 
             Spacer(minLength: 0)
@@ -105,11 +127,7 @@ struct SmallWidgetView: View {
     private func smallMemberRow(_ row: RankedMember, color: Color) -> some View {
         let member = row.member
         return HStack(spacing: 6) {
-            Text("\(row.rank)")
-                .font(Theme.font(14))
-                .foregroundStyle(color)
-                .fixedSize()
-                .frame(minWidth: 16, alignment: .leading)
+            RankText(rank: row.rank, color: color, size: 14, minWidth: 16)
 
             Text(member.displayName.uppercased())
                 .font(Theme.font(11))
@@ -160,14 +178,8 @@ struct MediumWidgetView: View {
             .padding(.horizontal, 6)
             .padding(.bottom, 8)
 
-            let rows = leaderboardRows(from: entry.ranked, limit: 5)
-            let colors = entry.memberColors
-            VStack(spacing: 5) {
-                ForEach(rows) { row in
-                    mediumMemberRow(row, color: colors[row.id] ?? Theme.dimText)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(rowAccessibilityLabel(row, statType: entry.statType))
-                }
+            LeaderboardRows(entry: entry, limit: 5, spacing: 5) { row, color in
+                mediumMemberRow(row, color: color)
             }
 
             Spacer(minLength: 0)
@@ -178,11 +190,7 @@ struct MediumWidgetView: View {
     private func mediumMemberRow(_ row: RankedMember, color: Color) -> some View {
         let member = row.member
         return HStack(spacing: 8) {
-            Text("\(row.rank)")
-                .font(Theme.font(13))
-                .foregroundStyle(color)
-                .fixedSize()
-                .frame(minWidth: 18, alignment: .leading)
+            RankText(rank: row.rank, color: color, size: 13, minWidth: 18)
 
             Text(member.displayName.uppercased())
                 .font(Theme.font(12))
@@ -258,14 +266,8 @@ struct LargeWidgetView: View {
             }
             .padding(.bottom, 12)
 
-            let rows = leaderboardRows(from: entry.ranked, limit: 8)
-            let colors = entry.memberColors
-            VStack(spacing: 6) {
-                ForEach(rows) { row in
-                    largeMemberCard(row, color: colors[row.id] ?? Theme.dimText)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(rowAccessibilityLabel(row, statType: entry.statType))
-                }
+            LeaderboardRows(entry: entry, limit: 8, spacing: 6) { row, color in
+                largeMemberCard(row, color: color)
             }
 
             Spacer(minLength: 0)
@@ -276,11 +278,7 @@ struct LargeWidgetView: View {
     private func largeMemberCard(_ row: RankedMember, color: Color) -> some View {
         let member = row.member
         return HStack(spacing: 10) {
-            Text("\(row.rank)")
-                .font(Theme.font(16))
-                .foregroundStyle(color)
-                .fixedSize()
-                .frame(minWidth: 24, alignment: .leading)
+            RankText(rank: row.rank, color: color, size: 16, minWidth: 24)
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
@@ -320,15 +318,11 @@ struct LargeWidgetView: View {
         }
         .padding(.vertical, 6)
         .padding(.horizontal, 10)
-        .background(Theme.cardBackground)
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(
-                    member.isCurrentUser ? Theme.accent.opacity(0.4) : Theme.cardBorder,
-                    lineWidth: member.isCurrentUser ? 1 : 0.5
-                )
+        .cardStyle(
+            cornerRadius: 8,
+            border: member.isCurrentUser ? Theme.accent.opacity(0.4) : Theme.cardBorder,
+            lineWidth: member.isCurrentUser ? 1 : 0.5
         )
-        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 }
 

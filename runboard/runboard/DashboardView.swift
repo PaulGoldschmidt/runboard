@@ -11,48 +11,33 @@ struct DashboardView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @Environment(\.scenePhase) private var scenePhase
 
     // Everything that must survive a layout change (folding or unfolding
     // iPhone Duo, rotating, resizing in Split View) lives here, above the
     // layout switch. Scene storage also keeps the stat across relaunches.
     @SceneStorage("dashboard.selectedStat") private var selectedStat: StatType = .weeklyKm
     @State private var showBoardSettings = false
-    @State private var lastRefresh: Date?
-
-    private var layout: ScreenLayout {
-        ScreenLayout(horizontal: horizontalSizeClass, vertical: verticalSizeClass)
-    }
 
     var body: some View {
         let allMembers = appState.cloudKit.members
         let ranked = allMembers.activeMembers().ranked(by: selectedStat)
         let colors = Theme.memberColors(for: allMembers)
-        let rankedMembers = ranked.map(\.member)
-        let showsChart = StatsGraphView.hasData(members: rankedMembers, statType: selectedStat)
+        let showsChart = StatsGraphView.hasData(members: ranked.map(\.member), statType: selectedStat)
 
         ZStack {
             Color.black.ignoresSafeArea()
 
-            switch layout {
+            switch ScreenLayout(horizontal: horizontalSizeClass, vertical: verticalSizeClass) {
             case .stacked:
                 VStack(spacing: 0) {
-                    header
-                    statusBanner
-                    statToggle
-                        .padding(.horizontal, 20)
-                        .padding(.bottom, 16)
+                    topSection
                     if showsChart {
-                        chart(rankedMembers, colors: colors, height: 200)
-                            .padding(.horizontal, 20)
-                            .padding(.bottom, 12)
+                        chartSection(ranked, colors: colors)
                     }
                     ScrollView {
-                        leaderboard(ranked, colors: colors)
-                            .padding(.horizontal, 20)
-                            .padding(.bottom, 20)
+                        leaderboardSection(ranked, colors: colors)
                     }
-                    .refreshable { await refresh(force: true) }
+                    .refreshable { await appState.refresh(force: true) }
                 }
 
             case .scrolling:
@@ -60,42 +45,26 @@ struct DashboardView: View {
                 // header, chart and list scroll together in one column.
                 ScrollView {
                     VStack(spacing: 0) {
-                        header
-                        statusBanner
-                        VStack(spacing: 0) {
-                            statToggle
-                                .padding(.bottom, 16)
-                            if showsChart {
-                                chart(rankedMembers, colors: colors, height: 200)
-                                    .padding(.bottom, 12)
-                            }
-                            leaderboard(ranked, colors: colors)
+                        topSection
+                        if showsChart {
+                            chartSection(ranked, colors: colors)
                         }
-                        .padding(.horizontal, 20)
-                        .padding(.bottom, 20)
+                        leaderboardSection(ranked, colors: colors)
                     }
                     .readableWidth()
                 }
-                .refreshable { await refresh(force: true) }
+                .refreshable { await appState.refresh(force: true) }
 
             case .split:
                 TwoPaneLayout {
                     VStack(spacing: 0) {
-                        Group {
-                            header
-                            statusBanner
-                            statToggle
-                                .padding(.horizontal, 20)
-                                .padding(.bottom, 16)
-                        }
-                        .readableWidth()
+                        topSection
+                            .readableWidth()
                         ScrollView {
-                            leaderboard(ranked, colors: colors)
-                                .padding(.horizontal, 20)
-                                .padding(.bottom, 20)
+                            leaderboardSection(ranked, colors: colors)
                                 .readableWidth()
                         }
-                        .refreshable { await refresh(force: true) }
+                        .refreshable { await appState.refresh(force: true) }
                     }
                 } secondary: {
                     insightsPane(ranked, colors: colors, showsChart: showsChart)
@@ -104,30 +73,37 @@ struct DashboardView: View {
         }
         .preferredColorScheme(.dark)
         .task {
-            await refresh(force: true)
+            await appState.refresh(force: true)
         }
-        .onChange(of: scenePhase) { _, phase in
-            // Coming back to the app (also across the Monday rollover) should
-            // show a current board without a manual pull-to-refresh.
-            guard phase == .active else { return }
-            Task { await refresh(force: false) }
-        }
+        .refreshingOnActivation(appState)
         .sheet(isPresented: $showBoardSettings) {
             BoardSettingsView()
         }
     }
 
-    /// `force` is for explicit requests (first appearance, pull-to-refresh);
-    /// automatic ones are skipped within a minute of the last refresh.
-    private func refresh(force: Bool) async {
-        if !force, let lastRefresh, Date().timeIntervalSince(lastRefresh) < 60 { return }
-        lastRefresh = Date()
-        // Each layout has its own pull-to-refresh, and SwiftUI cancels a
-        // refresh when its view is replaced (rotating, folding). Run the sync
-        // outside that task so a layout change can't abort it half way; the
-        // spinner still waits for it.
-        let appState = appState
-        await Task { await appState.refreshAndSync() }.value
+    // MARK: - Sections
+
+    /// Header, sync status and stat toggle.
+    private var topSection: some View {
+        VStack(spacing: 0) {
+            header
+            statusBanner
+            statToggle
+                .padding(.horizontal, 20)
+                .padding(.bottom, 16)
+        }
+    }
+
+    private func chartSection(_ ranked: [RankedMember], colors: [String: Color]) -> some View {
+        StatsGraphView(members: ranked.map(\.member), statType: selectedStat, memberColors: colors, chartHeight: 200)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 12)
+    }
+
+    private func leaderboardSection(_ ranked: [RankedMember], colors: [String: Color]) -> some View {
+        leaderboard(ranked, colors: colors)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 20)
     }
 
     // MARK: - Header
@@ -145,10 +121,8 @@ struct DashboardView: View {
 
                 if let code = appState.cloudKit.currentBoardCode {
                     Text(code)
-                        .font(Theme.caption)
-                        .foregroundStyle(Theme.dimText)
-                        .tracking(2)
-                        .accessibilityLabel("Board code \(code.map(String.init).joined(separator: " "))")
+                        .sectionLabelStyle()
+                        .accessibilityLabel(BoardCode.spokenLabel(code))
                 }
             }
 
@@ -210,18 +184,8 @@ struct DashboardView: View {
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .background(Theme.cardBackground)
         .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Theme.cardBorder, lineWidth: 1)
-        )
-    }
-
-    // MARK: - Chart
-
-    private func chart(_ members: [BoardMember], colors: [String: Color], height: CGFloat?) -> some View {
-        StatsGraphView(members: members, statType: selectedStat, memberColors: colors, chartHeight: height)
+        .cardStyle(cornerRadius: 10)
     }
 
     // MARK: - Leaderboard
@@ -233,9 +197,7 @@ struct DashboardView: View {
                 ProgressView()
                     .tint(Theme.accent)
                 Text("LOADING...")
-                    .font(Theme.caption)
-                    .foregroundStyle(Theme.dimText)
-                    .tracking(2)
+                    .sectionLabelStyle()
             }
             .frame(maxWidth: .infinity)
             .padding(.top, 60)
@@ -266,25 +228,18 @@ struct DashboardView: View {
     private func insightsPane(_ ranked: [RankedMember], colors: [String: Color], showsChart: Bool) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("HISTORY")
-                .font(Theme.caption)
-                .foregroundStyle(Theme.dimText)
-                .tracking(2)
+                .sectionLabelStyle()
                 .accessibilityAddTraits(.isHeader)
 
             if showsChart {
-                chart(ranked.map(\.member), colors: colors, height: nil)
+                StatsGraphView(members: ranked.map(\.member), statType: selectedStat, memberColors: colors)
             } else {
                 Text("Weekly history shows up here\nonce runs from two weeks are in.")
                     .font(Theme.caption)
                     .foregroundStyle(Theme.dimText)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Theme.cardBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12)
-                            .stroke(Theme.cardBorder, lineWidth: 1)
-                    )
+                    .cardStyle()
             }
 
             boardSummary(ranked)
@@ -295,43 +250,37 @@ struct DashboardView: View {
     }
 
     private func boardSummary(_ ranked: [RankedMember]) -> some View {
-        let weekTotal = ranked.reduce(0) { $0 + $1.member.currentWeekKilometers() }
+        let weekTotal = ranked.reduce(0) { total, entry in
+            // The weekly-km ranking already holds this value.
+            total + (selectedStat == .weeklyKm ? entry.value ?? 0 : entry.member.currentWeekKilometers())
+        }
+        let weekTotalText = StatType.weeklyKm.formatted(weekTotal)
         return HStack(alignment: .center, spacing: 20) {
             if let code = appState.cloudKit.currentBoardCode {
                 summaryValue(label: "BOARD CODE", value: code, accent: true)
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Board code \(code.map(String.init).joined(separator: " "))")
+                    .accessibilityLabel(BoardCode.spokenLabel(code))
             }
             summaryValue(label: "RUNNERS", value: "\(ranked.count)")
-            summaryValue(label: "BOARD KM", value: StatType.weeklyKm.formatted(weekTotal))
+            summaryValue(label: "BOARD KM", value: weekTotalText)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Board total this week, \(StatType.weeklyKm.formatted(weekTotal)) kilometers")
+                .accessibilityLabel("Board total this week, \(weekTotalText) kilometers")
 
             Spacer(minLength: 0)
 
             if let code = appState.cloudKit.currentBoardCode {
-                ShareLink(item: "Join my Runboard! Code: \(code)") {
+                ShareLink(item: BoardCode.shareText(code)) {
                     Image(systemName: "square.and.arrow.up")
                         .font(.title3)
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .background(Theme.cardBackground)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10)
-                                .stroke(Theme.cardBorder, lineWidth: 1)
-                        )
+                        .cardStyle(cornerRadius: 10)
                 }
                 .accessibilityLabel("Share board code")
             }
         }
         .padding(16)
-        .background(Theme.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(Theme.cardBorder, lineWidth: 1)
-        )
+        .cardStyle()
     }
 
     private func summaryValue(label: String, value: String, accent: Bool = false) -> some View {
@@ -347,6 +296,30 @@ struct DashboardView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
         }
+    }
+}
+
+// MARK: - Refresh on return
+
+private struct RefreshOnActivation: ViewModifier {
+    let appState: AppState
+    // Read here, not in DashboardView, so scene phase changes (app switcher,
+    // Control Center) don't re-render the dashboard and its chart.
+    @Environment(\.scenePhase) private var scenePhase
+
+    func body(content: Content) -> some View {
+        content.onChange(of: scenePhase) { _, phase in
+            // Coming back to the app (also across the Monday rollover) shows a
+            // current board without a manual pull-to-refresh.
+            guard phase == .active else { return }
+            Task { await appState.refresh() }
+        }
+    }
+}
+
+private extension View {
+    func refreshingOnActivation(_ appState: AppState) -> some View {
+        modifier(RefreshOnActivation(appState: appState))
     }
 }
 
@@ -413,26 +386,12 @@ private struct MemberCard: View {
             }
         }
         .padding(16)
-        .background(Theme.cardBackground)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(member.isCurrentUser ? Theme.accent.opacity(0.4) : Theme.cardBorder, lineWidth: member.isCurrentUser ? 1.5 : 1)
+        .cardStyle(
+            border: member.isCurrentUser ? Theme.accent.opacity(0.4) : Theme.cardBorder,
+            lineWidth: member.isCurrentUser ? 1.5 : 1
         )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityText)
-    }
-
-    private var accessibilityText: String {
-        var parts = ["Rank \(entry.rank)", member.displayName]
-        if member.isCurrentUser { parts.append("you") }
-        if entry.isLeader { parts.append("leader") }
-        switch (stat, entry.value) {
-        case (.weeklyKm, let value?): parts.append("\(stat.formatted(value)) kilometers this week")
-        case (.vo2Max, let value?): parts.append("VO2 Max \(stat.formatted(value))")
-        case (_, nil): parts.append("no data")
-        }
-        return parts.joined(separator: ", ")
+        .accessibilityLabel(entry.accessibilityLabel(stat: stat))
     }
 }
 

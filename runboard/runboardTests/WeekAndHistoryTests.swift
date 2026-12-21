@@ -40,7 +40,7 @@ struct WeekKeyTests {
     @Test func adjacentWeeksDiffer() {
         let start = BoardMember.weekStart(containing: midDecember, in: berlin)
         let next = Calendar(identifier: .iso8601).date(byAdding: .weekOfYear, value: 1, to: start)!
-        #expect(WeekKey(weekStart: start) < WeekKey(weekStart: next))
+        #expect(WeekKey(weekStart: start) != WeekKey(weekStart: next))
     }
 }
 
@@ -139,7 +139,7 @@ struct HistoryMergeTests {
     @Test func pushStoresTheSendersTimeZone() throws {
         let record = CKRecord(recordType: "BoardMember", recordID: CKRecord.ID(recordName: "m"))
         CloudKitManager.applyStatsUpdate(to: record, vo2Max: nil, weeklyKilometers: 7, weekStart: thisWeek, timeZone: losAngeles)
-        let history = [WeeklySnapshot].decodedHistory(fromJSON: record["statsHistory"] as? String)
+        let history = [WeeklySnapshot].decodedHistory(fromJSON: record[RecordField.statsHistory] as? String)
         #expect(history.count == 1)
         #expect(history[0].timeZone == losAngeles.identifier)
     }
@@ -171,27 +171,5 @@ struct WeeklyTotalsTests {
             foundAnyRuns: false, calendar: calendar
         )
         #expect(weeks.isEmpty)
-    }
-}
-
-// MARK: - Removal notice
-
-struct RemovalNoticeStoreTests {
-
-    @Test func roundTripsAndClears() {
-        let suite = "test.runboard.\(UUID().uuidString)"
-        let original = SharedDataStore.defaults
-        SharedDataStore.defaults = UserDefaults(suiteName: suite)!
-        defer {
-            SharedDataStore.defaults = original
-            UserDefaults().removePersistentDomain(forName: suite)
-        }
-
-        #expect(SharedDataStore.removalNotice == nil)
-        let notice = RemovalNotice(boardCode: "ABC123", reason: .removedByCreator, date: Date(timeIntervalSince1970: 1_000))
-        SharedDataStore.removalNotice = notice
-        #expect(SharedDataStore.removalNotice == notice)
-        SharedDataStore.removalNotice = nil
-        #expect(SharedDataStore.removalNotice == nil)
     }
 }

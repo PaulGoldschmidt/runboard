@@ -19,11 +19,14 @@ nonisolated struct WeeklySnapshot: Codable, Equatable, Identifiable {
     var id: Date { weekStart }
 
     var weekKey: WeekKey { WeekKey(weekStart: weekStart) }
+
+    /// Weeks of history kept per member.
+    static let historyLimit = 52
 }
 
 /// An ISO week (year + week number), the same whichever time zone its start
 /// was computed in.
-nonisolated struct WeekKey: Hashable, Comparable, Sendable {
+nonisolated struct WeekKey: Hashable, Sendable {
     let year: Int
     let week: Int
 
@@ -45,15 +48,7 @@ nonisolated struct WeekKey: Hashable, Comparable, Sendable {
 
     /// The week `date` falls in, by the clock of `timeZone`.
     init(containing date: Date, in timeZone: TimeZone) {
-        var calendar = Calendar(identifier: .iso8601)
-        calendar.timeZone = timeZone
-        let components = calendar.dateComponents([.yearForWeekOfYear, .weekOfYear], from: date)
-        year = components.yearForWeekOfYear ?? 0
-        week = components.weekOfYear ?? 0
-    }
-
-    static func < (a: WeekKey, b: WeekKey) -> Bool {
-        (a.year, a.week) < (b.year, b.week)
+        self.init(weekStart: BoardMember.weekStart(containing: date, in: timeZone))
     }
 }
 
@@ -80,6 +75,14 @@ nonisolated enum StatType: String, CaseIterable, Sendable {
         }
     }
 
+    /// The value one history week contributes to the chart.
+    func value(for snapshot: WeeklySnapshot) -> Double? {
+        switch self {
+        case .weeklyKm: return snapshot.weeklyKilometers
+        case .vo2Max: return snapshot.vo2Max
+        }
+    }
+
     /// One decimal in the user's locale ("47,2" in German), "---" for no data.
     func formatted(_ value: Double?, fractionDigits: Int = 1) -> String {
         guard let value else { return "---" }
@@ -94,6 +97,13 @@ nonisolated enum StatType: String, CaseIterable, Sendable {
         switch self {
         case .weeklyKm: return "KM"
         case .vo2Max: return "ML/KG/MIN"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .weeklyKm: return "KM"
+        case .vo2Max: return "VO2"
         }
     }
 }
@@ -156,6 +166,11 @@ nonisolated extension Array where Element == WeeklySnapshot {
             return []
         }
         return history.sorted { $0.weekStart < $1.weekStart }
+    }
+
+    /// The statsHistory JSON stored on a member record.
+    func encodedJSON() -> String? {
+        (try? JSONEncoder().encode(self)).flatMap { String(data: $0, encoding: .utf8) }
     }
 }
 
@@ -226,6 +241,19 @@ nonisolated struct RankedMember: Identifiable, Equatable, Sendable {
     /// Only an actual lead earns the trophy: a 0 km Monday tie or a board
     /// without VO2 data has no leader.
     var isLeader: Bool { rank == 1 && (value ?? 0) > 0 }
+
+    /// One VoiceOver phrase for a leaderboard row, in the app and the widget.
+    func accessibilityLabel(stat: StatType) -> String {
+        var parts = ["Rank \(rank)", member.displayName]
+        if member.isCurrentUser { parts.append("you") }
+        if isLeader { parts.append("leader") }
+        switch (stat, value) {
+        case (.weeklyKm, let value?): parts.append("\(stat.formatted(value)) kilometers this week")
+        case (.vo2Max, let value?): parts.append("VO2 Max \(stat.formatted(value))")
+        case (_, nil): parts.append("no data")
+        }
+        return parts.joined(separator: ", ")
+    }
 }
 
 nonisolated extension Array where Element == BoardMember {
@@ -234,7 +262,10 @@ nonisolated extension Array where Element == BoardMember {
     /// record id, so equal values never reshuffle between refreshes.
     func ranked(by stat: StatType, asOf now: Date = Date()) -> [RankedMember] {
         // Ranks compare values at the precision the UI shows (one decimal).
-        let entries = map { (member: $0, value: stat.value(for: $0, asOf: now), key: stat.value(for: $0, asOf: now).map(roundedToTenth)) }
+        let entries = map { member in
+            let value = stat.value(for: member, asOf: now)
+            return (member: member, value: value, key: value.map(roundedToTenth))
+        }
         let sorted = entries.sorted { a, b in
             switch (a.key, b.key) {
             case let (x?, y?) where x != y: return x > y
@@ -261,17 +292,16 @@ nonisolated extension Array where Element == BoardMember {
         return result
     }
 
+    /// Members in the order they joined (ties by record id), for lists that
+    /// shouldn't jump around as rankings change.
+    func sortedByJoinOrder() -> [BoardMember] {
+        sorted { ($0.joinedDate ?? .distantPast, $0.id) < ($1.joinedDate ?? .distantPast, $1.id) }
+    }
+
     /// Chart/legend colour slots in join order over the full member list, so a
     /// member keeps their colour when ranks change or inactive members hide.
     func colorSlots() -> [String: Int] {
-        let stableOrder = sorted {
-            ($0.joinedDate ?? .distantPast, $0.id) < ($1.joinedDate ?? .distantPast, $1.id)
-        }
-        var slots: [String: Int] = [:]
-        for (index, member) in stableOrder.enumerated() {
-            slots[member.id] = index
-        }
-        return slots
+        Dictionary(uniqueKeysWithValues: sortedByJoinOrder().enumerated().map { ($0.element.id, $0.offset) })
     }
 }
 
@@ -288,13 +318,13 @@ nonisolated extension BoardMember {
             .max { $0.lastUpdated < $1.lastUpdated }
             .flatMap { $0.vo2Max }
 
-        var historyByWeek: [Date: (snapshot: WeeklySnapshot, updated: Date)] = [:]
+        var historyByWeek: [WeekKey: (snapshot: WeeklySnapshot, updated: Date)] = [:]
         for member in group {
             for snap in member.statsHistory {
-                if let existing = historyByWeek[snap.weekStart], existing.updated >= member.lastUpdated {
+                if let existing = historyByWeek[snap.weekKey], existing.updated >= member.lastUpdated {
                     continue
                 }
-                historyByWeek[snap.weekStart] = (snap, member.lastUpdated)
+                historyByWeek[snap.weekKey] = (snap, member.lastUpdated)
             }
         }
 

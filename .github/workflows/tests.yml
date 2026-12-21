@@ -24,13 +24,4 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Run tests
-        run: |
-          xcodebuild -version
-          UDID=$(scripts/ci/newest-iphone-simulator.sh)
-          xcodebuild test \
-            -project runboard/runboard.xcodeproj \
-            -scheme runboard \
-            -destination "platform=iOS Simulator,id=$UDID" \
-            -only-testing:runboardTests \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO
+        run: scripts/ci/run-unit-tests.sh

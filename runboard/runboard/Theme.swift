@@ -61,10 +61,6 @@ enum Theme {
         chartColors[index % chartColors.count]
     }
 
-    static func chartColor(forRank rank: Int) -> Color {
-        chartColor(forIndex: rank - 1)
-    }
-
     /// One colour per member, matching the chart line and legend everywhere.
     static func memberColors(for members: [BoardMember]) -> [String: Color] {
         members.colorSlots().mapValues { chartColor(forIndex: $0) }
@@ -76,4 +72,25 @@ enum Theme {
     static let readableWidth: CGFloat = 640
     /// Width of form-style content (setup, settings).
     static let formWidth: CGFloat = 460
+}
+
+extension View {
+    /// The app's card: a translucent fill inside a hairline border.
+    func cardStyle(
+        cornerRadius: CGFloat = 12,
+        fill: Color = Theme.cardBackground,
+        border: Color = Theme.cardBorder,
+        lineWidth: CGFloat = 1
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius)
+        return background(fill, in: shape)
+            .overlay(shape.strokeBorder(border, lineWidth: lineWidth))
+    }
+
+    /// Small dimmed, letter-spaced label ("BOARD CODE", "MEMBERS").
+    func sectionLabelStyle() -> some View {
+        font(Theme.caption)
+            .foregroundStyle(Theme.dimText)
+            .tracking(2)
+    }
 }

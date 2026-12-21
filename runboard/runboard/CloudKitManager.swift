@@ -27,9 +27,9 @@ final class CloudKitManager {
     /// removed it, or the board is gone). Shown on the setup screen until
     /// dismissed; persisted so a removal found by a background sync is shown
     /// at the next launch.
-    var removalNotice: RemovalNotice?
-
-    @ObservationIgnored private var isLeaving = false
+    var removalNotice: RemovalNotice? {
+        didSet { SharedDataStore.removalNotice = removalNotice }
+    }
 
     private let container = CKContainer(identifier: SharedDataStore.cloudKitContainerID)
     private var database: CKDatabase { container.publicCloudDatabase }
@@ -55,15 +55,6 @@ final class CloudKitManager {
         SharedDataStore.displayName = myDisplayName
     }
 
-    /// Re-reads board identity from the shared store. The sync coordinator holds
-    /// its own instance whose init-time snapshot goes stale when the user joins,
-    /// creates, or leaves a board through the UI's instance mid-session.
-    func reloadIdentityFromStore() {
-        currentBoardCode = SharedDataStore.boardCode
-        myRecordName = SharedDataStore.myRecordName
-        myDisplayName = SharedDataStore.displayName
-    }
-
     // MARK: - Board Operations
 
     func createBoard(displayName: String) async throws {
@@ -83,17 +74,10 @@ final class CloudKitManager {
         async let saveBoard: Void = { _ = try await self.database.save(boardRecord) }()
         _ = try await (saveMember, saveBoard)
 
-        // Start the dashboard from a loading state, not a previous board.
-        members = []
-        hasFetched = false
-        dismissRemovalNotice()
-        currentBoardCode = code
-        myRecordName = memberID.recordName
-        myDisplayName = displayName
+        adoptBoard(code: code, recordName: memberID.recordName, displayName: displayName)
         boardCreatorName = displayName
         boardCreatorRecordName = memberID.recordName
         boardCreatedDate = Date()
-        persist()
     }
 
     func joinBoard(code: String, displayName: String) async throws {
@@ -106,7 +90,7 @@ final class CloudKitManager {
         // or throttled errors propagate as themselves.
         do {
             _ = try await database.record(for: boardID)
-        } catch let error as CKError where error.code == .unknownItem {
+        } catch let error where error.isUnknownItem {
             throw BoardError.boardNotFound
         }
 
@@ -132,24 +116,25 @@ final class CloudKitManager {
             } catch let cleanupError {
                 SyncLog.cloudkit.error("joinBoard: member cleanup failed: \(cleanupError.localizedDescription, privacy: .public)")
             }
-            if let ckError = error as? CKError, ckError.code == .unknownItem {
-                throw BoardError.boardNotFound
-            }
-            throw error
+            throw error.isUnknownItem ? BoardError.boardNotFound : error
         }
 
+        adoptBoard(code: upperCode, recordName: memberID.recordName, displayName: displayName)
+    }
+
+    /// Makes a just created or joined board this device's board, starting the
+    /// dashboard from a loading state rather than a previous board.
+    private func adoptBoard(code: String, recordName: String, displayName: String) {
         members = []
         hasFetched = false
-        dismissRemovalNotice()
-        currentBoardCode = upperCode
-        myRecordName = memberID.recordName
+        removalNotice = nil
+        currentBoardCode = code
+        myRecordName = recordName
         myDisplayName = displayName
         persist()
     }
 
     func fetchBoardMembers() async {
-        // The background sync runs its own instance; pick up a removal it found.
-        if adoptRemovalFromStore() { return }
         guard let code = currentBoardCode else { return }
 
         isLoading = true
@@ -183,8 +168,6 @@ final class CloudKitManager {
             boardCreatedDate = board.createdDate
 
             let fetched = board.members
-                .deduplicatedByNameAndStats()
-                .map { $0.backfillingVo2FromHistory() }
 
             if members != fetched {
                 members = fetched
@@ -196,7 +179,7 @@ final class CloudKitManager {
             guard isStillOnBoard(code) else { return }
             // Only a definite "no such board" ends membership; offline,
             // throttled or signed-out errors never do.
-            if let ckError = error as? CKError, ckError.code == .unknownItem {
+            if error.isUnknownItem {
                 handleRemoval(from: code, reason: .boardDeleted)
                 return
             }
@@ -206,42 +189,27 @@ final class CloudKitManager {
         }
     }
 
-    /// True while both this instance and the shared store (written by
-    /// whichever instance last created, joined or left) are still on `code`.
+    /// False once the board was left, switched or dropped while a request
+    /// for it was in flight; its result must then be discarded.
     private func isStillOnBoard(_ code: String) -> Bool {
-        currentBoardCode == code && SharedDataStore.boardCode == code
+        currentBoardCode == code
     }
 
     // MARK: - Removal
 
     /// Ends membership locally after the board dropped this member: clears
-    /// the board (so no instance uploads to it again), the cache, the widget
-    /// and pending retries, and records a notice for the setup screen.
+    /// the board (so no further uploads go to it), the cache, the widget and
+    /// pending retries, and leaves a notice for the setup screen (persisted,
+    /// so one found by a background sync shows at the next launch).
     private func handleRemoval(from code: String, reason: RemovalNotice.Reason) {
-        // Our own leave also drops us from the list before it clears state.
-        guard !isLeaving, SharedDataStore.leavingBoardCode != code else { return }
         SyncLog.cloudkit.info("no longer on board \(code, privacy: .public): \(reason.rawValue, privacy: .public)")
-        let notice = RemovalNotice(boardCode: code, reason: reason, date: Date())
-        SharedDataStore.removalNotice = notice
-        removalNotice = notice
+        removalNotice = RemovalNotice(boardCode: code, reason: reason, date: Date())
         clearLocalBoard()
         Task { await RetryQueue.shared.clear() }
     }
 
-    /// True when another instance already found that this board dropped us.
-    private func adoptRemovalFromStore() -> Bool {
-        guard let code = currentBoardCode,
-              SharedDataStore.boardCode == nil,
-              let notice = SharedDataStore.removalNotice,
-              notice.boardCode == code else { return false }
-        removalNotice = notice
-        clearLocalBoard()
-        return true
-    }
-
     func dismissRemovalNotice() {
         removalNotice = nil
-        SharedDataStore.removalNotice = nil
     }
 
     /// - Parameter recomputedWeeks: fresh HealthKit totals for past weeks, to
@@ -347,7 +315,7 @@ final class CloudKitManager {
         record[RecordField.weeklyKilometers] = weeklyKilometers
         record[RecordField.lastUpdated] = Date()
 
-        var history = Self.decodeHistoryRaw(record)
+        var history = [WeeklySnapshot].decodedHistory(fromJSON: record[RecordField.statsHistory] as? String)
         // The sender's time zone rides along with the week, so viewers in
         // other zones can tell when this week ends on the sender's clock.
         let incoming = WeeklySnapshot(
@@ -358,7 +326,7 @@ final class CloudKitManager {
         )
         history = Self.mergeHistory(history, with: incoming, recomputed: recomputedWeeks)
 
-        if let data = try? JSONEncoder().encode(history), let json = String(data: data, encoding: .utf8) {
+        if let json = history.encodedJSON() {
             record[RecordField.statsHistory] = json
         }
     }
@@ -400,39 +368,24 @@ final class CloudKitManager {
         byWeek[incoming.weekKey] = current
 
         let sorted = byWeek.values.sorted { $0.weekStart > $1.weekStart }
-        return Array(sorted.prefix(52))
-    }
-
-    nonisolated private static func decodeHistoryRaw(_ record: CKRecord) -> [WeeklySnapshot] {
-        guard let json = record["statsHistory"] as? String,
-              let data = json.data(using: .utf8),
-              let history = try? JSONDecoder().decode([WeeklySnapshot].self, from: data) else {
-            return []
-        }
-        return history
+        return Array(sorted.prefix(WeeklySnapshot.historyLimit))
     }
 
     func leaveBoard() async {
-        // A second tap while the first leave is still talking to CloudKit
-        // must not run the removal twice or clear state under it.
-        guard !isLeaving else { return }
-        isLeaving = true
-        defer { isLeaving = false }
-
-        if let code = currentBoardCode, let recordName = myRecordName {
-            // The background sync must not mistake our own leave for removal.
-            SharedDataStore.leavingBoardCode = code
-            defer { SharedDataStore.leavingBoardCode = nil }
-            do {
-                try await removeMemberFromBoard(memberRecordName: recordName, boardCode: code)
-            } catch {
-                // Leaving is the user's decision; clear local state regardless.
-                SyncLog.cloudkit.error("leaveBoard: remote removal failed: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-
+        let code = currentBoardCode
+        let recordName = myRecordName
+        // Forget the board first: a request still in flight for it then sees
+        // it's no longer this device's board and drops its result, rather
+        // than reading our own departure as a removal. Leaving is the user's
+        // decision, so a failed remote update doesn't undo it.
         clearLocalBoard()
-        dismissRemovalNotice()
+        removalNotice = nil
+        guard let code, let recordName else { return }
+        do {
+            try await removeMemberFromBoard(memberRecordName: recordName, boardCode: code)
+        } catch {
+            SyncLog.cloudkit.error("leaveBoard: remote removal failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     /// Forgets the board on this device: identity, cache and widget.
@@ -491,7 +444,7 @@ final class CloudKitManager {
                 names.removeAll { $0 == memberRecordName }
                 record[RecordField.memberRecordNames] = names as [String]
             }
-        } catch let error as CKError where error.code == .unknownItem {
+        } catch let error where error.isUnknownItem {
             // The board itself is gone, so there is no list to remove from.
             SyncLog.cloudkit.info("board no longer exists; nothing to remove from")
         }

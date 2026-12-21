@@ -15,10 +15,14 @@ struct BoardSetupView: View {
     @State private var displayName = ""
     @State private var joinCode = ""
     @State private var mode: Mode = .none
-    @State private var createdCode: String?
     @State private var isLoading = false
     @State private var errorMessage: String?
     @FocusState private var focusedField: Field?
+
+    /// The new board's code while its share screen is up.
+    private var createdCode: String? {
+        isPresentingNewBoard ? appState.cloudKit.currentBoardCode : nil
+    }
 
     enum Mode {
         case none, create, join
@@ -117,16 +121,12 @@ struct BoardSetupView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 28)
                     .padding(.vertical, 8)
-                    .background(Theme.cardBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.cardBorder, lineWidth: 1))
+                    .cardStyle(cornerRadius: 8)
             }
         }
         .frame(maxWidth: .infinity)
         .padding(16)
-        .background(Color.orange.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.orange.opacity(0.35), lineWidth: 1))
+        .cardStyle(fill: Color.orange.opacity(0.08), border: Color.orange.opacity(0.35))
         .transition(.opacity)
     }
 
@@ -153,31 +153,13 @@ struct BoardSetupView: View {
             Button {
                 withAnimation { mode = .create }
             } label: {
-                Text("CREATE BOARD")
-                    .font(Theme.headline)
-                    .tracking(2)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                    .background(Theme.accent)
-                    .foregroundStyle(.black)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                wideLabel("CREATE BOARD", filled: true)
             }
 
             Button {
                 withAnimation { mode = .join }
             } label: {
-                Text("JOIN BOARD")
-                    .font(Theme.headline)
-                    .tracking(2)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                    .background(Theme.cardBackground)
-                    .foregroundStyle(.white)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12)
-                            .stroke(Theme.cardBorder, lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                wideLabel("JOIN BOARD", filled: false)
             }
         }
     }
@@ -187,55 +169,10 @@ struct BoardSetupView: View {
     private var createBoardView: some View {
         VStack(spacing: 20) {
             Text("YOUR NAME")
-                .font(Theme.caption)
-                .foregroundStyle(Theme.dimText)
-                .tracking(2)
-
-            TextField("", text: $displayName, prompt: Text("Enter name").foregroundStyle(Theme.dimText))
-                .font(Theme.body)
-                .foregroundStyle(.white)
-                .padding(14)
-                .background(Theme.cardBackground)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(Theme.cardBorder, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.words)
-                .textContentType(.givenName)
-                .focused($focusedField, equals: .name)
-                .submitLabel(.go)
-                .onSubmit { if canCreate { Task { await createBoard() } } }
-
-            if let errorMessage {
-                Text(errorMessage)
-                    .font(Theme.caption)
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.center)
-            }
-
-            Button {
-                Task { await createBoard() }
-            } label: {
-                Group {
-                    if isLoading {
-                        ProgressView()
-                            .tint(.black)
-                    } else {
-                        Text("CREATE")
-                            .font(Theme.headline)
-                            .tracking(2)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 16)
-                .background(canCreate ? Theme.accent : Theme.dimText)
-                .foregroundStyle(.black)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-            }
-            .disabled(!canCreate || isLoading)
-
+                .sectionLabelStyle()
+            nameField(submitLabel: .go) { Task { await createBoard() } }
+            errorText
+            primaryButton("CREATE", enabled: canCreate) { await createBoard() }
             backButton
         }
     }
@@ -245,21 +182,14 @@ struct BoardSetupView: View {
     private var joinBoardView: some View {
         VStack(spacing: 20) {
             Text("BOARD CODE")
-                .font(Theme.caption)
-                .foregroundStyle(Theme.dimText)
-                .tracking(2)
+                .sectionLabelStyle()
 
             TextField("", text: $joinCode, prompt: Text("XXXXXX").foregroundStyle(Theme.dimText))
                 .font(Theme.headline)
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
                 .padding(14)
-                .background(Theme.cardBackground)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(Theme.cardBorder, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .cardStyle(cornerRadius: 10)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.characters)
                 .focused($focusedField, equals: .code)
@@ -272,55 +202,10 @@ struct BoardSetupView: View {
                 .accessibilityLabel("Board code")
 
             Text("YOUR NAME")
-                .font(Theme.caption)
-                .foregroundStyle(Theme.dimText)
-                .tracking(2)
-
-            TextField("", text: $displayName, prompt: Text("Enter name").foregroundStyle(Theme.dimText))
-                .font(Theme.body)
-                .foregroundStyle(.white)
-                .padding(14)
-                .background(Theme.cardBackground)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(Theme.cardBorder, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.words)
-                .textContentType(.givenName)
-                .focused($focusedField, equals: .name)
-                .submitLabel(.join)
-                .onSubmit { if canJoin { Task { await joinBoard() } } }
-
-            if let errorMessage {
-                Text(errorMessage)
-                    .font(Theme.caption)
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.center)
-            }
-
-            Button {
-                Task { await joinBoard() }
-            } label: {
-                Group {
-                    if isLoading {
-                        ProgressView()
-                            .tint(.black)
-                    } else {
-                        Text("JOIN")
-                            .font(Theme.headline)
-                            .tracking(2)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 16)
-                .background(canJoin ? Theme.accent : Theme.dimText)
-                .foregroundStyle(.black)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-            }
-            .disabled(!canJoin || isLoading)
-
+                .sectionLabelStyle()
+            nameField(submitLabel: .join) { Task { await joinBoard() } }
+            errorText
+            primaryButton("JOIN", enabled: canJoin) { await joinBoard() }
             backButton
         }
     }
@@ -330,9 +215,7 @@ struct BoardSetupView: View {
     private func boardCreatedView(code: String) -> some View {
         VStack(spacing: 20) {
             Text("YOUR BOARD CODE")
-                .font(Theme.caption)
-                .foregroundStyle(Theme.dimText)
-                .tracking(2)
+                .sectionLabelStyle()
 
             Text(code)
                 .font(Theme.font(48))
@@ -341,41 +224,92 @@ struct BoardSetupView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.5)
                 .textSelection(.enabled)
-                .accessibilityLabel("Board code \(code.map(String.init).joined(separator: " "))")
+                .accessibilityLabel(BoardCode.spokenLabel(code))
 
             Text("Share this code with your friends so they can join your board.")
                 .font(Theme.caption)
                 .foregroundStyle(Theme.dimText)
                 .multilineTextAlignment(.center)
 
-            ShareLink(item: "Join my Runboard! Code: \(code)") {
-                Text("SHARE CODE")
-                    .font(Theme.body)
-                    .tracking(2)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
-                    .background(Theme.cardBackground)
-                    .foregroundStyle(.white)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10)
-                            .stroke(Theme.cardBorder, lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            ShareLink(item: BoardCode.shareText(code)) {
+                wideLabel("SHARE CODE", filled: false, font: Theme.body)
             }
 
             Button {
                 // Hand over to the dashboard (ContentView gates on this).
                 isPresentingNewBoard = false
             } label: {
-                Text("CONTINUE")
-                    .font(Theme.headline)
-                    .tracking(2)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                    .background(Theme.accent)
-                    .foregroundStyle(.black)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                wideLabel("CONTINUE", filled: true)
             }
+        }
+    }
+
+    // MARK: - Controls
+
+    private func nameField(submitLabel: SubmitLabel, onSubmit: @escaping () -> Void) -> some View {
+        TextField("", text: $displayName, prompt: Text("Enter name").foregroundStyle(Theme.dimText))
+            .font(Theme.body)
+            .foregroundStyle(.white)
+            .padding(14)
+            .cardStyle(cornerRadius: 10)
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.words)
+            .textContentType(.givenName)
+            .focused($focusedField, equals: .name)
+            .submitLabel(submitLabel)
+            .onSubmit(onSubmit)
+    }
+
+    @ViewBuilder
+    private var errorText: some View {
+        if let errorMessage {
+            Text(errorMessage)
+                .font(Theme.caption)
+                .foregroundStyle(.red)
+                .multilineTextAlignment(.center)
+        }
+    }
+
+    /// The form's action: accent when it can run, a spinner while it runs.
+    private func primaryButton(_ title: String, enabled: Bool, action: @escaping () async -> Void) -> some View {
+        Button {
+            Task { await action() }
+        } label: {
+            Group {
+                if isLoading {
+                    ProgressView()
+                        .tint(.black)
+                } else {
+                    Text(title)
+                        .font(Theme.headline)
+                        .tracking(2)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 16)
+            .background(enabled ? Theme.accent : Theme.dimText, in: RoundedRectangle(cornerRadius: 12))
+            .foregroundStyle(.black)
+        }
+        .disabled(!enabled || isLoading)
+    }
+
+    /// A full-width button label: accent-filled for the main action, a card
+    /// for the secondary one.
+    @ViewBuilder
+    private func wideLabel(_ title: String, filled: Bool, font: Font = Theme.headline) -> some View {
+        let text = Text(title)
+            .font(font)
+            .tracking(2)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 16)
+        if filled {
+            text
+                .foregroundStyle(.black)
+                .background(Theme.accent, in: RoundedRectangle(cornerRadius: 12))
+        } else {
+            text
+                .foregroundStyle(.white)
+                .cardStyle()
         }
     }
 
@@ -419,7 +353,6 @@ struct BoardSetupView: View {
         isPresentingNewBoard = true
         do {
             try await appState.cloudKit.createBoard(displayName: trimmedName)
-            createdCode = appState.cloudKit.currentBoardCode
         } catch let error as BoardError {
             isPresentingNewBoard = false
             errorMessage = error.localizedDescription

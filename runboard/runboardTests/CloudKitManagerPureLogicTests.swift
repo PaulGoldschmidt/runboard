@@ -73,7 +73,7 @@ struct ApplyStatsUpdateTests {
     @Test func historyStillRecordsWeekWhenVo2IsNil() {
         let record = makeRecord(vo2Max: 50.0)
         CloudKitManager.applyStatsUpdate(to: record, vo2Max: nil, weeklyKilometers: 20.0, weekStart: CloudKitManager.currentWeekStart())
-        let history = [WeeklySnapshot].decodedHistory(fromJSON: record["statsHistory"] as? String)
+        let history = [WeeklySnapshot].decodedHistory(fromJSON: record[RecordField.statsHistory] as? String)
         #expect(history.count == 1)
         #expect(history[0].weeklyKilometers == 20.0)
     }

@@ -28,9 +28,16 @@ nonisolated struct FetchedBoard: Sendable {
     /// Member record names in the order the Board record lists them.
     let memberRecordNames: [String]
     /// Members in `memberRecordNames` order, minus records that no longer
-    /// exist. Not deduplicated or backfilled; callers apply
-    /// `deduplicatedByNameAndStats()` and `backfillingVo2FromHistory()`.
+    /// exist, deduplicated and with VO2 Max backfilled, ready to show.
     let members: [BoardMember]
+}
+
+extension Error {
+    /// CloudKit's "no such record": the one error that means a board or
+    /// member is really gone rather than unreachable right now.
+    nonisolated var isUnknownItem: Bool {
+        (self as? CKError)?.code == .unknownItem
+    }
 }
 
 /// Reads a board and its members from the public database.
@@ -64,8 +71,9 @@ nonisolated enum BoardMemberFetcher {
         let boardRecord = try await database.record(for: CKRecord.ID(recordName: code))
         let names = memberRecordNames(of: boardRecord)
 
-        var seen = Set<String>()
-        let ids = names.filter { seen.insert($0).inserted }.map { CKRecord.ID(recordName: $0) }
+        // Order and duplicates are handled by orderedMembers; the request
+        // only needs each record once.
+        let ids = Set(names).map { CKRecord.ID(recordName: $0) }
         let results = ids.isEmpty ? [:] : try await database.records(for: ids, desiredKeys: memberKeys)
 
         return FetchedBoard(
@@ -74,6 +82,8 @@ nonisolated enum BoardMemberFetcher {
             createdDate: boardRecord.creationDate,
             memberRecordNames: names,
             members: try orderedMembers(names: names, results: results, currentRecordName: currentRecordName)
+                .deduplicatedByNameAndStats()
+                .map { $0.backfillingVo2FromHistory() }
         )
     }
 
@@ -96,7 +106,7 @@ nonisolated enum BoardMemberFetcher {
             switch results[CKRecord.ID(recordName: name)] {
             case .success(let record):
                 members.append(member(from: record, currentRecordName: currentRecordName))
-            case .failure(let error as CKError) where error.code == .unknownItem:
+            case .failure(let error) where error.isUnknownItem:
                 continue
             case .failure(let error):
                 throw error

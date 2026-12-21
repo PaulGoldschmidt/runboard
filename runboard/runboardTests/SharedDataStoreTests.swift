@@ -102,4 +102,15 @@ struct SharedDataStoreTests {
             #expect(loaded.first?.isCurrentUser == true)
         }
     }
+
+    @Test func removalNoticeRoundTripsAndClears() {
+        withTestDefaults {
+            #expect(SharedDataStore.removalNotice == nil)
+            let notice = RemovalNotice(boardCode: "ABC123", reason: .removedByCreator, date: Date(timeIntervalSince1970: 1_000))
+            SharedDataStore.removalNotice = notice
+            #expect(SharedDataStore.removalNotice == notice)
+            SharedDataStore.removalNotice = nil
+            #expect(SharedDataStore.removalNotice == nil)
+        }
+    }
 }

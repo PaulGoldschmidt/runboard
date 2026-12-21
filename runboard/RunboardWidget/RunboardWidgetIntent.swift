@@ -23,26 +23,9 @@ enum WidgetStatType: String, AppEnum {
         ]
     }
 
-    var fullLabel: String {
-        switch self {
-        case .weeklyKm: return "WEEKLY KM"
-        case .vo2Max: return "VO2 MAX"
-        }
-    }
-
-    var shortLabel: String {
-        switch self {
-        case .weeklyKm: return "KM"
-        case .vo2Max: return "VO2"
-        }
-    }
-
-    var unitLabel: String {
-        switch self {
-        case .weeklyKm: return "KM"
-        case .vo2Max: return "ML/KG/MIN"
-        }
-    }
+    var fullLabel: String { statType.rawValue }
+    var shortLabel: String { statType.shortLabel }
+    var unitLabel: String { statType.unitLabel }
 
     /// The app-side stat this widget option ranks by.
     var statType: StatType {

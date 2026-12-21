@@ -33,12 +33,21 @@ final class BackgroundSyncCoordinator {
     private static let foregroundDebounce: TimeInterval = 5
     private static let bgAppRefreshInterval: TimeInterval = 4 * 60 * 60
 
-    private let healthKit = HealthKitManager()
-    private let cloudKit = CloudKitManager()
+    /// The app's only instances, shared with the UI through AppState, so the
+    /// sync and the screen always agree on the board and HealthKit state.
+    let healthKit = HealthKitManager()
+    let cloudKit = CloudKitManager()
+
+    /// App Store screenshot mode: demo data in memory, nothing is synced.
+    nonisolated static let isSeeded = CommandLine.arguments.contains("--seeded")
 
     private var observerQueries: [HKObserverQuery] = []
     private var didEnableBackgroundDelivery = false
     private var lastSyncAt: Date = .distantPast
+    /// Re-reading a year of workouts is only needed when past weeks may have
+    /// changed: once per process, then when HealthKit reports deleted or
+    /// back-dated workouts.
+    private var needsHistoryRecompute = true
     private let cycles = UploadCycleGate()
 
     private init() {}
@@ -196,22 +205,24 @@ final class BackgroundSyncCoordinator {
     }
 
     private func performUpload(trigger: Trigger) async -> Bool {
-        // The UI joins/leaves boards through its own CloudKitManager instance;
-        // ours only sees that via the shared store.
-        cloudKit.reloadIdentityFromStore()
-
-        guard cloudKit.hasBoard else {
+        guard !Self.isSeeded, cloudKit.hasBoard else {
             SyncLog.cloudkit.debug("no board joined — skipping upload")
             return true
         }
 
+        var pastWeeksChanged: Bool
         do {
-            try await advanceAnchors(for: trigger)
+            pastWeeksChanged = try await advanceAnchors(for: trigger)
         } catch {
             SyncLog.hk.error("anchor advance failed: \(error.localizedDescription, privacy: .public)")
+            pastWeeksChanged = true
         }
+        // The anchors have moved on, so remember a past-week change until an
+        // upload carrying the corrected history succeeds.
+        if pastWeeksChanged { needsHistoryRecompute = true }
+        let includeHistory = needsHistoryRecompute
 
-        let outcome = await healthKit.refreshAll()
+        let outcome = await healthKit.refreshAll(includeHistory: includeHistory)
 
         // Expired BGTask: don't start network work the system is about to cut off.
         guard !Task.isCancelled else { return false }
@@ -240,10 +251,11 @@ final class BackgroundSyncCoordinator {
             )
             await RetryQueue.shared.clear()
             lastSyncAt = Date()
-            // Reloads widget timelines itself, and only when the board changed.
-            // Also where a removal from the board is noticed: it clears the
-            // board from the shared store, so no later cycle uploads again.
-            if !Task.isCancelled {
+            if includeHistory { needsHistoryRecompute = false }
+            // A foreground refresh reloads the board itself (AppState.refresh).
+            // Otherwise this refreshes the widget cache, and is where a removal
+            // from the board is noticed, which stops all later uploads.
+            if !trigger.isForeground && !Task.isCancelled {
                 await cloudKit.fetchBoardMembers()
             }
             SyncLog.cloudkit.info("upload cycle complete (km=\(km, privacy: .public))")
@@ -255,18 +267,26 @@ final class BackgroundSyncCoordinator {
         }
     }
 
-    private func advanceAnchors(for trigger: Trigger) async throws {
+    /// Advances the HealthKit anchors and returns whether workouts from
+    /// before this week were deleted or added (a correction to past weeks).
+    private func advanceAnchors(for trigger: Trigger) async throws -> Bool {
         let types: [HKSampleType]
         switch trigger {
         case .observer(let type): types = [type]
         default: types = HealthKitManager.observedTypes
         }
 
+        let weekStart = CloudKitManager.currentWeekStart()
+        var pastWorkoutsChanged = false
         for type in types {
             let previous = SharedDataStore.hkAnchorData(for: type.identifier)
-            let nextData = try await healthKit.advanceAnchor(for: type, from: previous)
-            SharedDataStore.setHkAnchorData(nextData, for: type.identifier)
+            let next = try await healthKit.advanceAnchor(for: type, from: previous, changesBefore: weekStart)
+            SharedDataStore.setHkAnchorData(next.anchorData, for: type.identifier)
+            if type == HKObjectType.workoutType() && next.changedBeforeCutoff {
+                pastWorkoutsChanged = true
+            }
         }
+        return pastWorkoutsChanged
     }
 
     private func drainRetryQueue() async {
@@ -296,13 +316,13 @@ final class BackgroundSyncCoordinator {
 
     // MARK: - Testable policy
 
-    /// Timezone changes shift the local ISO week start by up to ~a day, so
-    /// same-week entries are matched with tolerance rather than exact equality;
-    /// entries from other weeks are ~7 days away and never match.
+    /// Matched by week rather than exact date: a time zone change shifts the
+    /// local week start by hours, but it is still the same week.
     nonisolated static func newestCurrentWeekEntry(
         in entries: [PendingUpload],
         currentWeek: Date
     ) -> PendingUpload? {
-        entries.last { abs($0.weekStart.timeIntervalSince(currentWeek)) < 26 * 3_600 }
+        let week = WeekKey(weekStart: currentWeek)
+        return entries.last { WeekKey(weekStart: $0.weekStart) == week }
     }
 }

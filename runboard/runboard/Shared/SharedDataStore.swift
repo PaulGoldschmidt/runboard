@@ -34,7 +34,6 @@ enum SharedDataStore {
         static let cachedMembers = "cachedMembers"
         static let hkAnchorPrefix = "hkAnchor."
         static let removalNotice = "removalNotice"
-        static let leavingBoardCode = "leavingBoardCode"
     }
 
     static var boardCode: String? {
@@ -55,38 +54,29 @@ enum SharedDataStore {
     /// Set when this device was dropped from its board; cleared once seen
     /// or when the user creates, joins or leaves a board.
     static var removalNotice: RemovalNotice? {
-        get {
-            guard let data = defaults.data(forKey: Keys.removalNotice) else { return nil }
-            return try? JSONDecoder().decode(RemovalNotice.self, from: data)
-        }
-        set {
-            if let newValue, let data = try? JSONEncoder().encode(newValue) {
-                defaults.set(data, forKey: Keys.removalNotice)
-            } else {
-                defaults.removeObject(forKey: Keys.removalNotice)
-            }
-        }
-    }
-
-    /// The board this device is leaving right now, so a sync that sees it
-    /// already missing from the board's list doesn't report a removal.
-    static var leavingBoardCode: String? {
-        get { defaults.string(forKey: Keys.leavingBoardCode) }
-        set { defaults.set(newValue, forKey: Keys.leavingBoardCode) }
+        get { decoded(RemovalNotice.self, forKey: Keys.removalNotice) }
+        set { store(newValue, forKey: Keys.removalNotice) }
     }
 
     static func cacheMembers(_ members: [BoardMember]) {
-        if let data = try? JSONEncoder().encode(members) {
-            defaults.set(data, forKey: Keys.cachedMembers)
-        }
+        store(members, forKey: Keys.cachedMembers)
     }
 
     static func loadCachedMembers() -> [BoardMember] {
-        guard let data = defaults.data(forKey: Keys.cachedMembers),
-              let members = try? JSONDecoder().decode([BoardMember].self, from: data) else {
-            return []
+        (decoded([BoardMember].self, forKey: Keys.cachedMembers) ?? []).deduplicatedByNameAndStats()
+    }
+
+    /// JSON in the shared defaults; nil removes the key.
+    private static func store<Value: Encodable>(_ value: Value?, forKey key: String) {
+        if let value, let data = try? JSONEncoder().encode(value) {
+            defaults.set(data, forKey: key)
+        } else if value == nil {
+            defaults.removeObject(forKey: key)
         }
-        return members.deduplicatedByNameAndStats()
+    }
+
+    private static func decoded<Value: Decodable>(_ type: Value.Type, forKey key: String) -> Value? {
+        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(type, from: $0) }
     }
 
     static func clearCache() {

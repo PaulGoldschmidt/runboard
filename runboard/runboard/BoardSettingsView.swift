@@ -12,7 +12,6 @@ struct BoardSettingsView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
     @State private var confirmLeave = false
-    @State private var isLeaving = false
 
     private var cloudKit: CloudKitManager { appState.cloudKit }
 
@@ -40,7 +39,8 @@ struct BoardSettingsView: View {
 
                 Section {
                     let activeIDs = Set(cloudKit.members.activeMembers().map(\.id))
-                    ForEach(sortedMembers) { member in
+                    // Join order, so the list doesn't jump as rankings change.
+                    ForEach(cloudKit.members.sortedByJoinOrder()) { member in
                         memberRow(member, isActive: activeIDs.contains(member.id))
                             .swipeActions(edge: .trailing) {
                                 if cloudKit.isCreator && !member.isCurrentUser {
@@ -53,7 +53,8 @@ struct BoardSettingsView: View {
                             }
                     }
                 } header: {
-                    sectionHeader("MEMBERS")
+                    Text("MEMBERS")
+                        .sectionLabelStyle()
                 } footer: {
                     VStack(alignment: .leading, spacing: 6) {
                         if let error = cloudKit.errorMessage {
@@ -84,7 +85,7 @@ struct BoardSettingsView: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(Color.black)
-            .readableWidth(Theme.readableWidth)
+            .readableWidth()
             .background(Color.black.ignoresSafeArea())
             .toolbar {
                 ToolbarItem(placement: .principal) {
@@ -108,7 +109,10 @@ struct BoardSettingsView: View {
         .preferredColorScheme(.dark)
         .confirmationDialog("Leave this board?", isPresented: $confirmLeave, titleVisibility: .visible) {
             Button("Leave Board", role: .destructive) {
-                Task { await leave() }
+                // The board is forgotten right away (the dashboard and this
+                // sheet go with it); the server update finishes on its own.
+                dismiss()
+                Task { await cloudKit.leaveBoard() }
             }
         } message: {
             Text("Your stats are removed from the board. You can rejoin later with the code.")
@@ -120,9 +124,7 @@ struct BoardSettingsView: View {
     private func codeBlock(_ code: String) -> some View {
         VStack(spacing: 10) {
             Text("BOARD CODE")
-                .font(Theme.caption)
-                .foregroundStyle(Theme.dimText)
-                .tracking(2)
+                .sectionLabelStyle()
 
             Text(code)
                 .font(Theme.font(40))
@@ -131,21 +133,16 @@ struct BoardSettingsView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.5)
                 .textSelection(.enabled)
-                .accessibilityLabel("Board code \(code.map(String.init).joined(separator: " "))")
+                .accessibilityLabel(BoardCode.spokenLabel(code))
 
-            ShareLink(item: "Join my Runboard! Code: \(code)") {
+            ShareLink(item: BoardCode.shareText(code)) {
                 Text("SHARE CODE")
                     .font(Theme.caption)
                     .tracking(2)
+                    .foregroundStyle(.white)
                     .padding(.horizontal, 20)
                     .padding(.vertical, 10)
-                    .background(Theme.cardBackground)
-                    .foregroundStyle(.white)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(Theme.cardBorder, lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .cardStyle(cornerRadius: 8)
             }
             .buttonStyle(.plain)
         }
@@ -201,51 +198,20 @@ struct BoardSettingsView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func sectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(Theme.caption)
-            .foregroundStyle(Theme.dimText)
-            .tracking(2)
-    }
-
     private var leaveButton: some View {
         Button(role: .destructive) {
             confirmLeave = true
         } label: {
-            HStack {
-                Spacer()
-                if isLeaving {
-                    ProgressView()
-                        .tint(.red)
-                } else {
-                    Text("LEAVE BOARD")
-                        .font(Theme.body)
-                        .tracking(2)
-                }
-                Spacer()
-            }
-            .padding(.vertical, 6)
-            .foregroundStyle(.red)
+            Text("LEAVE BOARD")
+                .font(Theme.body)
+                .tracking(2)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .foregroundStyle(.red)
         }
-        .disabled(isLeaving)
     }
 
     // MARK: - Data
-
-    /// Join order, so the list doesn't jump around as rankings change.
-    private var sortedMembers: [BoardMember] {
-        cloudKit.members.sorted {
-            ($0.joinedDate ?? .distantPast, $0.id) < ($1.joinedDate ?? .distantPast, $1.id)
-        }
-    }
-
-    private func leave() async {
-        guard !isLeaving else { return }
-        isLeaving = true
-        await cloudKit.leaveBoard()
-        isLeaving = false
-        dismiss()
-    }
 
     private var healthStatusText: String? {
         switch appState.healthKit.status {

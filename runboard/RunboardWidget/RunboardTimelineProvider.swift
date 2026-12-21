@@ -100,8 +100,6 @@ struct RunboardTimelineProvider: AppIntentTimelineProvider {
                 database: container.publicCloudDatabase
             )
             let members = board.members
-                .deduplicatedByNameAndStats()
-                .map { $0.backfillingVo2FromHistory() }
             // The user may have left or switched boards while this ran.
             guard SharedDataStore.boardCode == code else { return SharedDataStore.loadCachedMembers() }
             SharedDataStore.cacheMembers(members)

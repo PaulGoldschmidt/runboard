@@ -94,11 +94,7 @@ struct UploadCycleGateTests {
         let probe = await CancellationProbe()
 
         let caller = Task { @MainActor in await gate.run(forwardsCancellation: true) { await probe.waitForCancellation() } }
-        var polls = 0
-        while !(await probe.started), polls < 6_000 {
-            try? await Task.sleep(for: .milliseconds(10))
-            polls += 1
-        }
+        await probe.waitUntilStarted()
         caller.cancel()
 
         let outcome = await race({ await caller.value }, timeout: .seconds(60))
@@ -129,11 +125,7 @@ struct UploadCycleGateTests {
         let probe = await CancellationProbe()
 
         let caller = Task { @MainActor in await gate.run(joinRunning: true) { await probe.waitForCancellation(seconds: 0.5) } }
-        var polls = 0
-        while !(await probe.started), polls < 6_000 {
-            try? await Task.sleep(for: .milliseconds(10))
-            polls += 1
-        }
+        await probe.waitUntilStarted()
         caller.cancel()
 
         let outcome = await race({ await caller.value }, timeout: .seconds(60))
@@ -147,6 +139,13 @@ struct UploadCycleGateTests {
     final class CancellationProbe {
         private(set) var started = false
         private(set) var sawCancellation = false
+
+        /// Polls (up to a minute) until the cycle body has begun.
+        func waitUntilStarted() async {
+            for _ in 0..<6_000 where !started {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
 
         func waitForCancellation(seconds: Double = 30) async {
             started = true

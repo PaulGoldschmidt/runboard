@@ -14,7 +14,6 @@ permissions:
 env:
   PROJECT: runboard/runboard.xcodeproj
   SCHEME: runboard
-  UNIT_TESTS: runboardTests
 
 jobs:
   build:
@@ -52,11 +51,7 @@ jobs:
           echo "### $VERSION ($BUILD)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Test
-        run: |
-          xcodebuild -version
-          UDID=$(scripts/ci/newest-iphone-simulator.sh)
-          xcodebuild test -project "$PROJECT" -scheme "$SCHEME" -destination "platform=iOS Simulator,id=$UDID" -only-testing:"$UNIT_TESTS" -quiet \
-            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
+        run: scripts/ci/run-unit-tests.sh
 
       # The archive needs a development identity; without a stored one Xcode mints a new certificate every run.
       # Distribution signing is cloud-managed via the API key unless the .p12 also carries distribution identities.
