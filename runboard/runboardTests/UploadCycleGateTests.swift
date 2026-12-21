@@ -87,7 +87,73 @@ struct UploadCycleGateTests {
         #expect(await recorder.finished == 1)
     }
 
+    // An expired BGTask cancels the caller. The cycle runs in the gate's own
+    // unstructured task, so the cancellation has to be forwarded to it.
+    @Test func cancellingTheCallerCancelsItsCycle() async {
+        let gate = await UploadCycleGate()
+        let probe = await CancellationProbe()
+
+        let caller = Task { @MainActor in await gate.run(forwardsCancellation: true) { await probe.waitForCancellation() } }
+        var polls = 0
+        while !(await probe.started), polls < 6_000 {
+            try? await Task.sleep(for: .milliseconds(10))
+            polls += 1
+        }
+        caller.cancel()
+
+        let outcome = await race({ await caller.value }, timeout: .seconds(60))
+        #expect(outcome == .completed)
+        #expect(await probe.sawCancellation)
+    }
+
+    @Test func cancelledWaiterDoesNotStartItsOwnCycle() async {
+        let gate = await UploadCycleGate()
+        let recorder = await Recorder()
+
+        let first = Task { @MainActor in await gate.run { await recorder.cycle() } }
+        let waiter = Task { @MainActor in await gate.run(forwardsCancellation: true) { await recorder.cycle() } }
+        waiter.cancel()
+
+        let outcome = await race({ await first.value; await waiter.value }, timeout: .seconds(60))
+        guard outcome == .completed else {
+            Issue.record("a cancelled waiter stalled the gate")
+            return
+        }
+        #expect(await recorder.started == 1)
+    }
+
+    // A UI refresh is cancelled whenever SwiftUI replaces its view (rotating,
+    // folding iPhone Duo); the upload it started must still finish.
+    @Test func cancellingAForegroundCallerLetsItsCycleFinish() async {
+        let gate = await UploadCycleGate()
+        let probe = await CancellationProbe()
+
+        let caller = Task { @MainActor in await gate.run(joinRunning: true) { await probe.waitForCancellation(seconds: 0.5) } }
+        var polls = 0
+        while !(await probe.started), polls < 6_000 {
+            try? await Task.sleep(for: .milliseconds(10))
+            polls += 1
+        }
+        caller.cancel()
+
+        let outcome = await race({ await caller.value }, timeout: .seconds(60))
+        #expect(outcome == .completed)
+        #expect(await probe.sawCancellation == false)
+    }
+
     // MARK: - Helpers
+
+    @MainActor
+    final class CancellationProbe {
+        private(set) var started = false
+        private(set) var sawCancellation = false
+
+        func waitForCancellation(seconds: Double = 30) async {
+            started = true
+            try? await Task.sleep(for: .seconds(seconds))
+            sawCancellation = Task.isCancelled
+        }
+    }
 
     private enum Outcome { case completed, timedOut }
 

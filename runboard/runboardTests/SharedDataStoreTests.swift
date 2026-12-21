@@ -25,7 +25,7 @@ struct SharedDataStoreTests {
     }
 
     @Test func cacheMembersRoundtrip() throws {
-        try withTestDefaults {
+        withTestDefaults {
             let members = [
                 BoardMember(id: "a", displayName: "Alice", vo2Max: 50.0, weeklyKilometers: 30.0, lastUpdated: Date(timeIntervalSince1970: 1_000_000)),
                 BoardMember(id: "b", displayName: "Bob", vo2Max: nil, weeklyKilometers: 15.5, lastUpdated: Date(timeIntervalSince1970: 2_000_000)),
@@ -37,14 +37,14 @@ struct SharedDataStoreTests {
     }
 
     @Test func loadCachedMembersReturnsEmptyWhenNoCache() throws {
-        try withTestDefaults {
+        withTestDefaults {
             let loaded = SharedDataStore.loadCachedMembers()
             #expect(loaded.isEmpty)
         }
     }
 
     @Test func clearCacheRemovesCachedMembers() throws {
-        try withTestDefaults {
+        withTestDefaults {
             let members = [
                 BoardMember(id: "c", displayName: "Charlie", vo2Max: 45.0, weeklyKilometers: 20.0, lastUpdated: Date())
             ]
@@ -56,7 +56,7 @@ struct SharedDataStoreTests {
     }
 
     @Test func boardCodeGetSet() throws {
-        try withTestDefaults {
+        withTestDefaults {
             #expect(SharedDataStore.boardCode == nil)
             SharedDataStore.boardCode = "ABC123"
             #expect(SharedDataStore.boardCode == "ABC123")
@@ -64,7 +64,7 @@ struct SharedDataStoreTests {
     }
 
     @Test func myRecordNameGetSet() throws {
-        try withTestDefaults {
+        withTestDefaults {
             #expect(SharedDataStore.myRecordName == nil)
             SharedDataStore.myRecordName = "record-42"
             #expect(SharedDataStore.myRecordName == "record-42")
@@ -72,7 +72,7 @@ struct SharedDataStoreTests {
     }
 
     @Test func displayNameGetSet() throws {
-        try withTestDefaults {
+        withTestDefaults {
             #expect(SharedDataStore.displayName == nil)
             SharedDataStore.displayName = "TestUser"
             #expect(SharedDataStore.displayName == "TestUser")
@@ -80,7 +80,7 @@ struct SharedDataStoreTests {
     }
 
     @Test func settingPropertyToNilClearsIt() throws {
-        try withTestDefaults {
+        withTestDefaults {
             SharedDataStore.boardCode = "XYZ"
             SharedDataStore.boardCode = nil
             #expect(SharedDataStore.boardCode == nil)
@@ -88,7 +88,7 @@ struct SharedDataStoreTests {
     }
 
     @Test func cacheMultipleMembersWithHistory() throws {
-        try withTestDefaults {
+        withTestDefaults {
             let history = [
                 WeeklySnapshot(weekStart: Date(timeIntervalSince1970: 1_000_000), weeklyKilometers: 25.0, vo2Max: 48.0),
                 WeeklySnapshot(weekStart: Date(timeIntervalSince1970: 2_000_000), weeklyKilometers: 30.0, vo2Max: 49.5),

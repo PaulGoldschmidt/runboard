@@ -15,7 +15,16 @@ import Foundation
 final class UploadCycleGate {
     private var inflight: Task<Void, Never>?
 
-    func run(joinRunning: Bool = false, _ work: @escaping @MainActor () async -> Void) async {
+    /// - Parameter forwardsCancellation: Cancel the cycle this caller starts
+    ///   when the caller is cancelled. Only for a caller whose cancellation
+    ///   means "stop now" (an expiring BGTask). A UI refresh is cancelled by
+    ///   SwiftUI whenever its view is replaced (rotating, folding, resizing),
+    ///   which must not abort an upload that is already under way.
+    func run(
+        joinRunning: Bool = false,
+        forwardsCancellation: Bool = false,
+        _ work: @escaping @MainActor () async -> Void
+    ) async {
         if joinRunning, let existing = inflight {
             await existing.value
             return
@@ -31,11 +40,25 @@ final class UploadCycleGate {
             await existing.value
         }
 
+        // A BGTask that expired while it waited has no use for a cycle of its own.
+        if forwardsCancellation && Task.isCancelled { return }
+
         let task = Task { @MainActor [self] in
             await work()
             inflight = nil
         }
         inflight = task
-        await task.value
+        guard forwardsCancellation else {
+            await task.value
+            return
+        }
+        // The cycle runs in its own unstructured task so joiners can share
+        // it, which cuts it off from the owner's cancellation; forward it.
+        // Joiners never cancel a cycle they didn't start.
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 }

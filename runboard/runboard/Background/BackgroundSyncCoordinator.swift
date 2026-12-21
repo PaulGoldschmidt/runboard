@@ -8,7 +8,6 @@ import CloudKit
 import Foundation
 import HealthKit
 import os
-import WidgetKit
 
 @MainActor
 final class BackgroundSyncCoordinator {
@@ -23,9 +22,14 @@ final class BackgroundSyncCoordinator {
             if case .foreground = self { return true }
             return false
         }
+
+        var isBackgroundTask: Bool {
+            if case .bgAppRefresh = self { return true }
+            return false
+        }
     }
 
-    static let appRefreshIdentifier = "p3g3.runboard.refresh"
+    nonisolated static let appRefreshIdentifier = "p3g3.runboard.refresh"
     private static let foregroundDebounce: TimeInterval = 5
     private static let bgAppRefreshInterval: TimeInterval = 4 * 60 * 60
 
@@ -43,37 +47,50 @@ final class BackgroundSyncCoordinator {
 
     /// Must be called synchronously from `AppDelegate.didFinishLaunchingWithOptions`
     /// so the BGTaskScheduler handler is registered before iOS queries it.
+    ///
+    /// The launch handler is delivered on the main queue. Its SDK type isn't
+    /// Sendable, so this closure inherits the class's main-actor isolation;
+    /// with `using: nil` iOS called it on a background queue anyway (a data
+    /// race today, a runtime isolation trap in Swift 6 mode). On main it can
+    /// also install the expiration handler immediately instead of after a hop.
     func registerBackgroundTasks() {
-        BGTaskScheduler.shared.register(
+        let registered = BGTaskScheduler.shared.register(
             forTaskWithIdentifier: Self.appRefreshIdentifier,
-            using: nil
+            using: .main
         ) { [weak self] task in
-            guard let task = task as? BGAppRefreshTask else {
+            guard let self, let task = task as? BGAppRefreshTask else {
                 task.setTaskCompleted(success: false)
                 return
             }
-            Task { @MainActor in
-                self?.handleAppRefresh(task: task)
-            }
+            self.handleAppRefresh(task: task)
         }
-        SyncLog.bootstrap.info("BGTaskScheduler handler registered")
+        SyncLog.bootstrap.info("BGTaskScheduler handler registered: \(registered, privacy: .public)")
     }
 
-    /// Kicks off HealthKit background delivery, attaches observer queries, and
-    /// schedules the next app-refresh. Safe to call more than once; guards ensure
-    /// we only enable delivery / attach observers the first time.
+    /// Sets up HealthKit observation (if authorization has been asked for)
+    /// and makes sure an app-refresh request is pending. Safe to call more
+    /// than once.
     func bootstrap() {
         Task { @MainActor in
-            await enableHealthKitIfNeeded()
-            attachObserversIfNeeded()
-            scheduleNextAppRefresh()
+            await setUpHealthKitObservation()
+            await scheduleAppRefreshIfNeeded()
         }
     }
 
-    private func enableHealthKitIfNeeded() async {
-        guard !didEnableBackgroundDelivery, healthKit.isAvailable else { return }
-        await healthKit.enableBackgroundDelivery()
-        didEnableBackgroundDelivery = true
+    /// Enables background delivery and attaches the observer queries;
+    /// idempotent. Skipped at launch until the HealthKit prompt has been
+    /// answered on some launch; `HealthKitManager.requestAuthorization()`
+    /// calls it again once the prompt resolves, which covers first launch.
+    func setUpHealthKitObservation() async {
+        guard healthKit.isAvailable else { return }
+        guard await healthKit.hasRequestedAuthorization() else {
+            SyncLog.bootstrap.info("HealthKit authorization not requested yet — deferring observation setup")
+            return
+        }
+        if !didEnableBackgroundDelivery {
+            didEnableBackgroundDelivery = await healthKit.enableBackgroundDelivery()
+        }
+        attachObserversIfNeeded()
     }
 
     private func attachObserversIfNeeded() {
@@ -93,16 +110,54 @@ final class BackgroundSyncCoordinator {
 
     private func handleAppRefresh(task: BGAppRefreshTask) {
         SyncLog.bgtask.info("BGAppRefresh fired")
+        // The request that launched this task is no longer pending.
         scheduleNextAppRefresh()
 
+        let completion = Self.completion(for: task)
         let work = Task { @MainActor in
-            await runUploadCycle(trigger: .bgAppRefresh)
-            task.setTaskCompleted(success: true)
+            let succeeded = await runUploadCycle(trigger: .bgAppRefresh)
+            if completion.complete(success: succeeded && !Task.isCancelled) {
+                SyncLog.bgtask.info("BGAppRefresh finished (success=\(succeeded, privacy: .public))")
+            }
         }
+        Self.installExpirationHandler(on: task, cancelling: work, completion: completion)
+    }
+
+    // The two helpers below are nonisolated on purpose: BGTask's handler types
+    // aren't Sendable, so closures formed on the main actor would be
+    // main-actor-isolated, yet iOS may call the expiration handler on any queue.
+
+    nonisolated private static func completion(for task: BGTask) -> CompleteOnce {
+        CompleteOnce { success in task.setTaskCompleted(success: success) }
+    }
+
+    nonisolated private static func installExpirationHandler(
+        on task: BGTask,
+        cancelling work: Task<Void, Never>,
+        completion: CompleteOnce
+    ) {
         task.expirationHandler = {
             SyncLog.bgtask.fault("BGAppRefresh expired")
             work.cancel()
+            completion.complete(success: false)
         }
+    }
+
+    /// Submitting replaces a pending request and restarts its delay, so a
+    /// launch (including a HealthKit background relaunch) only submits when
+    /// none is pending. The refresh handler always resubmits.
+    private func scheduleAppRefreshIfNeeded() async {
+        let pending = await Self.isAppRefreshPending()
+        guard !pending else {
+            SyncLog.bgtask.debug("BGAppRefresh already pending")
+            return
+        }
+        scheduleNextAppRefresh()
+    }
+
+    nonisolated private static func isAppRefreshPending() async -> Bool {
+        let requests = await BGTaskScheduler.shared.pendingTaskRequests()
+        return requests.contains { $0.identifier == appRefreshIdentifier }
     }
 
     func scheduleNextAppRefresh() {
@@ -118,28 +173,36 @@ final class BackgroundSyncCoordinator {
 
     // MARK: - Upload cycle
 
-    func runUploadCycle(trigger: Trigger) async {
+    /// Returns whether this caller's own cycle got its numbers to CloudKit
+    /// (or had nothing to upload). A foreground call that is debounced or
+    /// joins a running cycle returns true.
+    @discardableResult
+    func runUploadCycle(trigger: Trigger) async -> Bool {
         if case .foreground = trigger,
            Date().timeIntervalSince(lastSyncAt) < Self.foregroundDebounce {
-            return
+            return true
         }
 
         // A foreground refresh only needs the result of *a* cycle, so it joins
         // one already in flight; observer wakes and BGTask runs each get their
         // own cycle behind it so newly delivered samples are never skipped.
-        await cycles.run(joinRunning: trigger.isForeground) { [self] in
-            await performUpload(trigger: trigger)
+        var succeeded = true
+        // Only an expiring BGTask may cut a cycle short; foreground callers
+        // are cancelled by SwiftUI on any layout change.
+        await cycles.run(joinRunning: trigger.isForeground, forwardsCancellation: trigger.isBackgroundTask) { [self] in
+            succeeded = await performUpload(trigger: trigger)
         }
+        return succeeded
     }
 
-    private func performUpload(trigger: Trigger) async {
+    private func performUpload(trigger: Trigger) async -> Bool {
         // The UI joins/leaves boards through its own CloudKitManager instance;
         // ours only sees that via the shared store.
         cloudKit.reloadIdentityFromStore()
 
         guard cloudKit.hasBoard else {
             SyncLog.cloudkit.debug("no board joined — skipping upload")
-            return
+            return true
         }
 
         do {
@@ -150,13 +213,16 @@ final class BackgroundSyncCoordinator {
 
         let outcome = await healthKit.refreshAll()
 
+        // Expired BGTask: don't start network work the system is about to cut off.
+        guard !Task.isCancelled else { return false }
+
         // A failed distance read (locked device, auth pending, transient error)
         // must not be published as 0 km. Give any queued good snapshot a chance
         // instead and try again next cycle.
         guard outcome.distanceSucceeded else {
             SyncLog.hk.error("weekly distance read failed — skipping upload this cycle")
             await drainRetryQueue()
-            return
+            return false
         }
 
         // Same rule for VO2: on a failed read, push nil, which updateMyStats
@@ -169,12 +235,16 @@ final class BackgroundSyncCoordinator {
             try await cloudKit.updateMyStats(vo2Max: vo2, weeklyKilometers: km, weekStart: weekStart)
             await RetryQueue.shared.clear()
             lastSyncAt = Date()
-            await cloudKit.fetchBoardMembers()
-            WidgetCenter.shared.reloadAllTimelines()
+            // Reloads widget timelines itself, and only when the board changed.
+            if !Task.isCancelled {
+                await cloudKit.fetchBoardMembers()
+            }
             SyncLog.cloudkit.info("upload cycle complete (km=\(km, privacy: .public))")
+            return true
         } catch {
             SyncLog.cloudkit.error("upload failed — enqueueing: \(error.localizedDescription, privacy: .public)")
             await RetryQueue.shared.enqueue(vo2Max: vo2, weeklyKilometers: km, weekStart: weekStart)
+            return false
         }
     }
 

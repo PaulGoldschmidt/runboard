@@ -60,6 +60,7 @@
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				"Fonts/GeistPixel-Circle.otf",
+				Shared/BoardMemberFetcher.swift,
 				Shared/SharedDataStore.swift,
 				Shared/SharedModels.swift,
 				Theme.swift,

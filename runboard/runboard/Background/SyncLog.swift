@@ -6,7 +6,8 @@
 import Foundation
 import os
 
-enum SyncLog {
+/// Nonisolated so the RetryQueue actor and other off-main code can log.
+nonisolated enum SyncLog {
     static let subsystem = "p3g3.runboard.sync"
 
     static let bootstrap = Logger(subsystem: subsystem, category: "bootstrap")

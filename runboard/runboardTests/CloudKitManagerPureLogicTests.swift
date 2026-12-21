@@ -118,3 +118,32 @@ struct RetryReplayPolicyTests {
         #expect(picked?.weeklyKilometers == 7)
     }
 }
+
+// MARK: - Save Conflict Detection Tests
+
+struct RecordErrorTests {
+
+    private let boardID = CKRecord.ID(recordName: "BOARD1")
+
+    private func partialFailure(_ itemErrors: [CKRecord.ID: CKError]) -> CKError {
+        CKError(.partialFailure, userInfo: [CKPartialErrorsByItemIDKey: itemErrors])
+    }
+
+    // saveWithMerge retries only on serverRecordChanged; CloudKit can report
+    // that conflict wrapped in a partial failure.
+    @Test func unwrapsTheRecordsErrorFromAPartialFailure() {
+        let error = CloudKitManager.recordError(partialFailure([boardID: CKError(.serverRecordChanged)]), for: boardID)
+        #expect((error as? CKError)?.code == .serverRecordChanged)
+    }
+
+    @Test func keepsPartialFailureThatDoesNotNameTheRecord() {
+        let other = CKRecord.ID(recordName: "OTHER")
+        let error = CloudKitManager.recordError(partialFailure([other: CKError(.serverRecordChanged)]), for: boardID)
+        #expect((error as? CKError)?.code == .partialFailure)
+    }
+
+    @Test func leavesDirectErrorsAlone() {
+        let error = CloudKitManager.recordError(CKError(.networkFailure), for: boardID)
+        #expect((error as? CKError)?.code == .networkFailure)
+    }
+}

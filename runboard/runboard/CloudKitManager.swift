@@ -11,17 +11,6 @@ import Observation
 import os
 import WidgetKit
 
-private enum RecordField {
-    static let displayName = "displayName"
-    static let vo2Max = "vo2Max"
-    static let weeklyKilometers = "weeklyKilometers"
-    static let lastUpdated = "lastUpdated"
-    static let creatorName = "creatorName"
-    static let creatorRecordName = "creatorRecordName"
-    static let memberRecordNames = "memberRecordNames"
-    static let statsHistory = "statsHistory"
-}
-
 @Observable
 final class CloudKitManager {
     var members: [BoardMember] = []
@@ -35,6 +24,8 @@ final class CloudKitManager {
     var hasFetched = false
     var errorMessage: String?
 
+    @ObservationIgnored private var isLeaving = false
+
     private let container = CKContainer(identifier: SharedDataStore.cloudKitContainerID)
     private var database: CKDatabase { container.publicCloudDatabase }
 
@@ -45,6 +36,11 @@ final class CloudKitManager {
         currentBoardCode = SharedDataStore.boardCode
         myRecordName = SharedDataStore.myRecordName
         myDisplayName = SharedDataStore.displayName
+        // Show the last known board on the first frame instead of a spinner;
+        // hasFetched stays false until a live fetch lands.
+        if currentBoardCode != nil {
+            members = SharedDataStore.loadCachedMembers()
+        }
     }
 
     private func persist() {
@@ -65,6 +61,7 @@ final class CloudKitManager {
     // MARK: - Board Operations
 
     func createBoard(displayName: String) async throws {
+        try await requireICloudAccount()
         let code = generateBoardCode()
 
         let memberID = CKRecord.ID(recordName: "\(code)_\(UUID().uuidString)")
@@ -80,6 +77,9 @@ final class CloudKitManager {
         async let saveBoard: Void = { _ = try await self.database.save(boardRecord) }()
         _ = try await (saveMember, saveBoard)
 
+        // Start the dashboard from a loading state, not a previous board.
+        members = []
+        hasFetched = false
         currentBoardCode = code
         myRecordName = memberID.recordName
         myDisplayName = displayName
@@ -90,25 +90,49 @@ final class CloudKitManager {
     }
 
     func joinBoard(code: String, displayName: String) async throws {
+        try await requireICloudAccount()
+
         let upperCode = code.uppercased()
         let boardID = CKRecord.ID(recordName: upperCode)
 
-        let boardRecord: CKRecord
+        // Only a board that doesn't exist is "not found"; offline, signed-out
+        // or throttled errors propagate as themselves.
         do {
-            boardRecord = try await database.record(for: boardID)
-        } catch {
+            _ = try await database.record(for: boardID)
+        } catch let error as CKError where error.code == .unknownItem {
             throw BoardError.boardNotFound
         }
 
         let memberID = CKRecord.ID(recordName: "\(upperCode)_\(UUID().uuidString)")
         let memberRecord = makeMemberRecord(id: memberID, displayName: displayName)
-        try await database.save(memberRecord)
+        _ = try await database.save(memberRecord)
 
-        var memberNames = (boardRecord[RecordField.memberRecordNames] as? [String]) ?? []
-        memberNames.append(memberID.recordName)
-        boardRecord[RecordField.memberRecordNames] = memberNames as [String]
-        try await database.save(boardRecord)
+        // Merge into the latest Board record so concurrent joins don't
+        // overwrite each other; the append is idempotent across retries.
+        let memberName = memberID.recordName
+        do {
+            try await saveWithMerge(recordID: boardID) { record in
+                var names = BoardMemberFetcher.memberRecordNames(of: record)
+                guard !names.contains(memberName) else { return }
+                names.append(memberName)
+                record[RecordField.memberRecordNames] = names as [String]
+            }
+        } catch {
+            SyncLog.cloudkit.error("joinBoard: board update failed: \(error.localizedDescription, privacy: .public)")
+            // Don't leave a member record behind that no board lists.
+            do {
+                try await database.deleteRecord(withID: memberID)
+            } catch let cleanupError {
+                SyncLog.cloudkit.error("joinBoard: member cleanup failed: \(cleanupError.localizedDescription, privacy: .public)")
+            }
+            if let ckError = error as? CKError, ckError.code == .unknownItem {
+                throw BoardError.boardNotFound
+            }
+            throw error
+        }
 
+        members = []
+        hasFetched = false
         currentBoardCode = upperCode
         myRecordName = memberID.recordName
         myDisplayName = displayName
@@ -120,22 +144,28 @@ final class CloudKitManager {
 
         isLoading = true
         defer {
-            isLoading = false
-            hasFetched = true
+            // A fetch that outlived its board (left or switched mid-flight)
+            // must not mark the next board as loaded.
+            if currentBoardCode == code {
+                isLoading = false
+                hasFetched = true
+            }
         }
 
         do {
-            let boardID = CKRecord.ID(recordName: code)
-            let boardRecord = try await database.record(for: boardID)
+            let board = try await BoardMemberFetcher.fetchBoard(
+                code: code,
+                currentRecordName: myRecordName,
+                database: database
+            )
+            // Don't resurrect a board that was left while this was in flight.
+            guard isStillOnBoard(code) else { return }
 
-            boardCreatorName = boardRecord[RecordField.creatorName] as? String
-            boardCreatorRecordName = boardRecord[RecordField.creatorRecordName] as? String
-            boardCreatedDate = boardRecord.creationDate
+            boardCreatorName = board.creatorName
+            boardCreatorRecordName = board.creatorRecordName
+            boardCreatedDate = board.createdDate
 
-            let memberNames = (boardRecord[RecordField.memberRecordNames] as? [String]) ?? []
-            let memberIDs = memberNames.map { CKRecord.ID(recordName: $0) }
-
-            let fetched = await fetchMemberRecords(ids: memberIDs)
+            let fetched = board.members
                 .deduplicatedByNameAndStats()
                 .map { $0.backfillingVo2FromHistory() }
 
@@ -146,9 +176,17 @@ final class CloudKitManager {
             }
             errorMessage = nil
         } catch {
+            guard isStillOnBoard(code) else { return }
+            SyncLog.cloudkit.error("fetchBoardMembers failed: \(error.localizedDescription, privacy: .public)")
             errorMessage = "Could not load board."
             members = SharedDataStore.loadCachedMembers()
         }
+    }
+
+    /// True while both this instance and the shared store (written by
+    /// whichever instance last created, joined or left) are still on `code`.
+    private func isStillOnBoard(_ code: String) -> Bool {
+        currentBoardCode == code && SharedDataStore.boardCode == code
     }
 
     func updateMyStats(vo2Max: Double?, weeklyKilometers: Double, weekStart: Date? = nil) async throws {
@@ -185,6 +223,7 @@ final class CloudKitManager {
 
         while true {
             attempt += 1
+            try Task.checkCancellation()
             let record: CKRecord
             do {
                 record = try await db.record(for: recordID)
@@ -195,31 +234,38 @@ final class CloudKitManager {
 
             mutate(record)
 
-            let operation = CKModifyRecordsOperation(recordsToSave: [record], recordIDsToDelete: nil)
-            operation.savePolicy = .ifServerRecordUnchanged
-
+            // The async API reports the record's own outcome, and has no
+            // non-Sendable callback that would inherit this actor's isolation
+            // while CloudKit runs it on one of its own queues.
             do {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                    operation.modifyRecordsResultBlock = { result in
-                        switch result {
-                        case .success: continuation.resume()
-                        case .failure(let error): continuation.resume(throwing: error)
-                        }
-                    }
-                    db.add(operation)
-                }
+                let (saveResults, _) = try await db.modifyRecords(
+                    saving: [record],
+                    deleting: [],
+                    savePolicy: .ifServerRecordUnchanged
+                )
+                guard let result = saveResults[recordID] else { throw CKError(.internalError) }
+                _ = try result.get()
                 return
-            } catch let ckError as CKError where ckError.code == .serverRecordChanged {
+            } catch {
+                let recordError = Self.recordError(error, for: recordID)
+                guard (recordError as? CKError)?.code == .serverRecordChanged else { throw recordError }
                 guard attempt < maxRetries else {
                     SyncLog.cloudkit.fault("serverRecordChanged retries exhausted")
-                    throw ckError
+                    throw recordError
                 }
                 SyncLog.cloudkit.info("serverRecordChanged — retry \(attempt, privacy: .public)")
-                continue
-            } catch {
-                throw error
             }
         }
+    }
+
+    /// The error that applies to `recordID` itself. A per-record failure can
+    /// arrive wrapped in `.partialFailure`, with the real error (such as
+    /// `.serverRecordChanged`) keyed by record ID; the old code never looked
+    /// inside, so its conflict retry could not fire.
+    nonisolated static func recordError(_ error: any Error, for recordID: CKRecord.ID) -> any Error {
+        guard let ckError = error as? CKError, ckError.code == .partialFailure,
+              let itemError = ckError.partialErrorsByItemID?[recordID] else { return error }
+        return itemError
     }
 
     nonisolated static func applyStatsUpdate(
@@ -276,8 +322,19 @@ final class CloudKitManager {
     }
 
     func leaveBoard() async {
+        // A second tap while the first leave is still talking to CloudKit
+        // must not run the removal twice or clear state under it.
+        guard !isLeaving else { return }
+        isLeaving = true
+        defer { isLeaving = false }
+
         if let code = currentBoardCode, let recordName = myRecordName {
-            await removeMemberFromBoard(memberRecordName: recordName, boardCode: code)
+            do {
+                try await removeMemberFromBoard(memberRecordName: recordName, boardCode: code)
+            } catch {
+                // Leaving is the user's decision; clear local state regardless.
+                SyncLog.cloudkit.error("leaveBoard: remote removal failed: \(error.localizedDescription, privacy: .public)")
+            }
         }
 
         currentBoardCode = nil
@@ -288,6 +345,9 @@ final class CloudKitManager {
         boardCreatedDate = nil
         persist()
         members = []
+        hasFetched = false
+        errorMessage = nil
+        isLoading = false
         SharedDataStore.clearCache()
         WidgetCenter.shared.reloadAllTimelines()
     }
@@ -295,8 +355,16 @@ final class CloudKitManager {
     func removeMember(_ member: BoardMember) async {
         guard isCreator, !member.isCurrentUser, let code = currentBoardCode else { return }
 
-        await removeMemberFromBoard(memberRecordName: member.id, boardCode: code)
+        do {
+            try await removeMemberFromBoard(memberRecordName: member.id, boardCode: code)
+        } catch {
+            SyncLog.cloudkit.error("removeMember failed: \(error.localizedDescription, privacy: .public)")
+            errorMessage = "Could not remove \(member.displayName). Try again."
+            return
+        }
 
+        guard currentBoardCode == code else { return }
+        errorMessage = nil
         members.removeAll { $0.id == member.id }
         SharedDataStore.cacheMembers(members)
         WidgetCenter.shared.reloadAllTimelines()
@@ -312,54 +380,43 @@ final class CloudKitManager {
         return record
     }
 
-    private func removeMemberFromBoard(memberRecordName: String, boardCode: String) async {
+    /// Removes a member from the board's list, merged against the latest
+    /// server copy, then deletes their member record on a best-effort basis.
+    /// Throws when the board list could not be updated.
+    private func removeMemberFromBoard(memberRecordName: String, boardCode: String) async throws {
         let boardID = CKRecord.ID(recordName: boardCode)
-        if let boardRecord = try? await database.record(for: boardID) {
-            var names = (boardRecord[RecordField.memberRecordNames] as? [String]) ?? []
-            names.removeAll { $0 == memberRecordName }
-            boardRecord[RecordField.memberRecordNames] = names as [String]
-            _ = try? await database.save(boardRecord)
+        do {
+            try await saveWithMerge(recordID: boardID) { record in
+                var names = BoardMemberFetcher.memberRecordNames(of: record)
+                names.removeAll { $0 == memberRecordName }
+                record[RecordField.memberRecordNames] = names as [String]
+            }
+        } catch let error as CKError where error.code == .unknownItem {
+            // The board itself is gone, so there is no list to remove from.
+            SyncLog.cloudkit.info("board no longer exists; nothing to remove from")
         }
 
-        let memberID = CKRecord.ID(recordName: memberRecordName)
-        _ = try? await database.deleteRecord(withID: memberID)
+        // The board list is what matters: a member record left behind is
+        // invisible. Deleting can fail, e.g. when it belongs to another user.
+        do {
+            try await database.deleteRecord(withID: CKRecord.ID(recordName: memberRecordName))
+        } catch {
+            SyncLog.cloudkit.error("member record delete failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
-    nonisolated private func parseMember(from record: CKRecord, id: CKRecord.ID, currentRecordName: String?) -> BoardMember {
-        let history = [WeeklySnapshot].decodedHistory(fromJSON: record["statsHistory"] as? String)
-        return BoardMember(
-            id: id.recordName,
-            displayName: record["displayName"] as? String ?? "Unknown",
-            vo2Max: record["vo2Max"] as? Double,
-            weeklyKilometers: record["weeklyKilometers"] as? Double ?? 0.0,
-            lastUpdated: record["lastUpdated"] as? Date ?? Date(),
-            isCurrentUser: id.recordName == currentRecordName,
-            statsHistory: history,
-            joinedDate: record.creationDate
-        )
+    /// Writing to the public database needs a signed-in iCloud account
+    /// (reading doesn't), so create and join check up front.
+    private func requireICloudAccount() async throws {
+        let status = try await container.accountStatus()
+        guard status == .available else {
+            SyncLog.cloudkit.error("iCloud account unavailable (status \(status.rawValue, privacy: .public))")
+            throw BoardError.iCloudUnavailable
+        }
     }
 
     nonisolated static func currentWeekStart() -> Date {
         BoardMember.weekStart(containing: Date())
-    }
-
-    private func fetchMemberRecords(ids: [CKRecord.ID]) async -> [BoardMember] {
-        let db = database
-        let currentRecordName = myRecordName
-        return await withTaskGroup(of: BoardMember?.self) { group in
-            for memberID in ids {
-                group.addTask { [self] in
-                    guard let record = try? await db.record(for: memberID) else { return nil }
-                    return self.parseMember(from: record, id: memberID, currentRecordName: currentRecordName)
-                }
-            }
-
-            var results: [BoardMember] = []
-            for await member in group {
-                if let member { results.append(member) }
-            }
-            return results
-        }
     }
 
     private func generateBoardCode() -> String {
@@ -369,13 +426,16 @@ final class CloudKitManager {
 
 }
 
-enum BoardError: LocalizedError {
+nonisolated enum BoardError: LocalizedError {
     case boardNotFound
+    case iCloudUnavailable
 
     var errorDescription: String? {
         switch self {
         case .boardNotFound:
             return "No board found with that code."
+        case .iCloudUnavailable:
+            return "Sign in to iCloud in Settings to create or join a board."
         }
     }
 }

@@ -40,16 +40,35 @@ final class HealthKitManager {
             return
         }
 
-        let typesToRead: Set<HKObjectType> = [
-            HKQuantityType(.vo2Max),
-            HKObjectType.workoutType()
-        ]
-
         do {
-            try await store.requestAuthorization(toShare: [], read: typesToRead)
+            try await store.requestAuthorization(toShare: [], read: Self.readTypes)
             status = .authorized
         } catch {
             status = .denied
+            return
+        }
+
+        // On first launch the coordinator held off on background delivery and
+        // observer queries until the prompt was answered; set them up now.
+        // Idempotent on every later launch.
+        await BackgroundSyncCoordinator.shared.setUpHealthKitObservation()
+    }
+
+    private static let readTypes: Set<HKObjectType> = [
+        HKQuantityType(.vo2Max),
+        HKObjectType.workoutType()
+    ]
+
+    /// Whether the HealthKit permission prompt has been shown already, on
+    /// this launch or an earlier one.
+    func hasRequestedAuthorization() async -> Bool {
+        guard isAvailable else { return false }
+        do {
+            return try await store.statusForAuthorizationRequest(toShare: [], read: Self.readTypes) == .unnecessary
+        } catch {
+            // Can't tell; fall back to setting up, as before this check existed.
+            SyncLog.hk.error("authorization status check failed: \(error.localizedDescription, privacy: .public)")
+            return true
         }
     }
 
@@ -170,16 +189,21 @@ final class HealthKitManager {
 
     /// Registers the two observed sample types for iOS background delivery.
     /// Must be called after `requestAuthorization()` has resolved to `.authorized`.
-    func enableBackgroundDelivery() async {
-        guard isAvailable else { return }
+    /// Returns whether every type was registered; safe to call again.
+    @discardableResult
+    func enableBackgroundDelivery() async -> Bool {
+        guard isAvailable else { return false }
+        var allEnabled = true
         for type in Self.observedTypes {
             do {
                 try await store.enableBackgroundDelivery(for: type, frequency: .hourly)
                 SyncLog.hk.info("background delivery enabled for \(type.identifier, privacy: .public)")
             } catch {
+                allEnabled = false
                 SyncLog.hk.error("background delivery failed for \(type.identifier, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
         }
+        return allEnabled
     }
 
     /// Runs an anchored query against the given sample type. Returns the new anchor.
@@ -220,10 +244,11 @@ final class HealthKitManager {
         var queries: [HKObserverQuery] = []
         for type in Self.observedTypes {
             let query = HKObserverQuery(sampleType: type, predicate: nil) { _, rawCompletion, error in
-                // HealthKit's completion handler isn't Sendable by default; wrap it
-                // in an UncheckedSendable box so we can forward it across a Task boundary.
+                // HealthKit's completion handler isn't annotated Sendable but may be
+                // called from any thread; box it so it can cross a Task boundary.
+                let box = UncheckedSendableBox(value: rawCompletion)
                 let completion: @Sendable () -> Void = {
-                    rawCompletion()
+                    box.value()
                 }
                 if let error {
                     SyncLog.observer.error("observer error for \(type.identifier, privacy: .public): \(error.localizedDescription, privacy: .public)")
@@ -237,4 +262,11 @@ final class HealthKitManager {
         }
         return queries
     }
+}
+
+/// Carries a value that is thread-safe in practice but not annotated
+/// `Sendable` (such as HealthKit's observer completion handler) across
+/// isolation boundaries.
+nonisolated private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+    let value: Value
 }
