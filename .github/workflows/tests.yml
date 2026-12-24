@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Keep in sync with appstore.yml. Xcode 27.1+ is needed for the iPhone Duo
+  # Keep in sync with the shared App Store pipeline. Xcode 27.1+ is needed for the iPhone Duo
   # APIs and for the app to use iPhone Duo's full screen; the macos-26 images
   # only carry Xcode 26.
   DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer

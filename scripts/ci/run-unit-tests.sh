@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the unit tests on an iPhone simulator with the newest iOS runtime.
-# Used by both workflows; DEVELOPER_DIR (set there) picks the Xcode.
+# Used by tests.yml; DEVELOPER_DIR (set there) picks the Xcode.
 set -euo pipefail
 
 xcodebuild -version
