@@ -23,7 +23,6 @@ jobs:
       app-id: p3g3.runboard
       targets: runboard iOS
       unit-tests: runboardTests
-      runs-on: self-hosted
     secrets:
       ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
       ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
