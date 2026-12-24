@@ -44,6 +44,9 @@ final class BackgroundSyncCoordinator {
     private var observerQueries: [HKObserverQuery] = []
     private var didEnableBackgroundDelivery = false
     private var lastSyncAt: Date = .distantPast
+    /// The member record the last sync wrote to: a sync to a board that was
+    /// just left must not debounce the first one to the next board.
+    private var lastSyncedRecordName: String?
     /// Re-reading a year of workouts is only needed when past weeks may have
     /// changed: once per process, then when HealthKit reports deleted or
     /// back-dated workouts.
@@ -188,6 +191,7 @@ final class BackgroundSyncCoordinator {
     @discardableResult
     func runUploadCycle(trigger: Trigger) async -> Bool {
         if case .foreground = trigger,
+           lastSyncedRecordName == cloudKit.myRecordName,
            Date().timeIntervalSince(lastSyncAt) < Self.foregroundDebounce {
             return true
         }
@@ -242,6 +246,7 @@ final class BackgroundSyncCoordinator {
         let km = healthKit.weeklyRunningKilometers
         let weekStart = healthKit.lastDistanceWeekStart ?? CloudKitManager.currentWeekStart()
 
+        let recordName = cloudKit.myRecordName
         do {
             try await cloudKit.updateMyStats(
                 vo2Max: vo2,
@@ -251,6 +256,7 @@ final class BackgroundSyncCoordinator {
             )
             await RetryQueue.shared.clear()
             lastSyncAt = Date()
+            lastSyncedRecordName = recordName
             if includeHistory { needsHistoryRecompute = false }
             // A foreground refresh reloads the board itself (AppState.refresh).
             // Otherwise this refreshes the widget cache, and is where a removal

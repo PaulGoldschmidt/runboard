@@ -16,7 +16,7 @@ final class AppState {
     let cloudKit: CloudKitManager
     let seeded: Bool
 
-    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private let refreshes = BoardRefreshGate()
     @ObservationIgnored private var lastRefresh: Date?
 
     var hasCompletedOnboarding: Bool {
@@ -42,24 +42,17 @@ final class AppState {
     }
 
     /// Uploads this device's stats, then reloads the board. Callers share a
-    /// running refresh; unforced ones (returning to the app) skip it within a
-    /// minute of the last. The work runs in its own task, so SwiftUI
+    /// running refresh of the same board; unforced ones (returning to the app)
+    /// skip it within a minute of the last. The work runs in its own task, so SwiftUI
     /// cancelling a caller, e.g. a pull-to-refresh replaced by a layout
     /// change, can't abort it.
     func refresh(force: Bool = false) async {
         guard !seeded else { return }
-        if let refreshTask {
-            await refreshTask.value
-            return
-        }
         if !force, let lastRefresh, Date().timeIntervalSince(lastRefresh) < 60 { return }
-        lastRefresh = Date()
-        let task = Task {
+        await refreshes.run(membership: { cloudKit.myRecordName }) { [self] in
+            lastRefresh = Date()
             await BackgroundSyncCoordinator.shared.runUploadCycle(trigger: .foreground)
             await cloudKit.fetchBoardMembers()
         }
-        refreshTask = task
-        await task.value
-        refreshTask = nil
     }
 }

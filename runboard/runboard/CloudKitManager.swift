@@ -136,12 +136,13 @@ final class CloudKitManager {
 
     func fetchBoardMembers() async {
         guard let code = currentBoardCode else { return }
+        let recordName = myRecordName
 
         isLoading = true
         defer {
             // A fetch that outlived its board (left or switched mid-flight)
             // must not mark the next board as loaded.
-            if currentBoardCode == code {
+            if isStillOnBoard(code, as: recordName) {
                 isLoading = false
                 hasFetched = true
             }
@@ -150,15 +151,15 @@ final class CloudKitManager {
         do {
             let board = try await BoardMemberFetcher.fetchBoard(
                 code: code,
-                currentRecordName: myRecordName,
+                currentRecordName: recordName,
                 database: database
             )
             // Don't resurrect a board that was left while this was in flight.
-            guard isStillOnBoard(code) else { return }
+            guard isStillOnBoard(code, as: recordName) else { return }
 
             // The board loaded fine but no longer lists us: the creator
             // removed this member. Stop syncing to it and say so.
-            if let me = myRecordName, !board.memberRecordNames.contains(me) {
+            if let me = recordName, !board.memberRecordNames.contains(me) {
                 handleRemoval(from: code, reason: .removedByCreator)
                 return
             }
@@ -176,7 +177,7 @@ final class CloudKitManager {
             }
             errorMessage = nil
         } catch {
-            guard isStillOnBoard(code) else { return }
+            guard isStillOnBoard(code, as: recordName) else { return }
             // Only a definite "no such board" ends membership; offline,
             // throttled or signed-out errors never do.
             if error.isUnknownItem {
@@ -190,9 +191,11 @@ final class CloudKitManager {
     }
 
     /// False once the board was left, switched or dropped while a request
-    /// for it was in flight; its result must then be discarded.
-    private func isStillOnBoard(_ code: String) -> Bool {
-        currentBoardCode == code
+    /// for it was in flight; its result must then be discarded. The member
+    /// record tells a rejoin of the same board apart: a member list read before
+    /// the rejoin lacks the new record, which would look like a removal.
+    private func isStillOnBoard(_ code: String, as recordName: String?) -> Bool {
+        currentBoardCode == code && myRecordName == recordName
     }
 
     // MARK: - Removal
