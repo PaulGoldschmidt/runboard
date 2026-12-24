@@ -13,7 +13,7 @@ import os
 final class BackgroundSyncCoordinator {
     static let shared = BackgroundSyncCoordinator()
 
-    enum Trigger {
+    nonisolated enum Trigger {
         case foreground
         case observer(HKSampleType)
         case bgAppRefresh
@@ -263,6 +263,11 @@ final class BackgroundSyncCoordinator {
         } catch {
             SyncLog.cloudkit.error("upload failed — enqueueing: \(error.localizedDescription, privacy: .public)")
             await RetryQueue.shared.enqueue(vo2Max: vo2, weeklyKilometers: km, weekStart: weekStart)
+            // Our member record is gone: the creator probably removed us. The
+            // board says for sure, and a removal also clears the retry queue.
+            if Self.shouldCheckMembership(after: error, trigger: trigger) && !Task.isCancelled {
+                await cloudKit.fetchBoardMembers()
+            }
             return false
         }
     }
@@ -315,6 +320,13 @@ final class BackgroundSyncCoordinator {
     }
 
     // MARK: - Testable policy
+
+    /// Whether a failed upload should be followed by a look at the board. Only
+    /// a missing member record hints at a removal; offline or throttled errors
+    /// don't. A foreground refresh reloads the board itself (AppState.refresh).
+    nonisolated static func shouldCheckMembership(after error: any Error, trigger: Trigger) -> Bool {
+        error.isUnknownItem && !trigger.isForeground
+    }
 
     /// Matched by week rather than exact date: a time zone change shifts the
     /// local week start by hours, but it is still the same week.
