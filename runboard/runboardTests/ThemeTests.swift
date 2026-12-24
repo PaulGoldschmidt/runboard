@@ -15,26 +15,14 @@ struct ThemeTests {
         #expect(Theme.chartColors.count == 12)
     }
 
-    @Test func chartColorForRankOne() {
-        #expect(Theme.chartColor(forRank: 1) == Theme.accent)
-    }
-
-    @Test func chartColorForRankTwo() {
-        #expect(Theme.chartColor(forRank: 2) == Theme.secondaryAccent)
+    @Test func firstSlotsUseTheAccents() {
+        #expect(Theme.chartColor(forIndex: 0) == Theme.accent)
+        #expect(Theme.chartColor(forIndex: 1) == Theme.secondaryAccent)
     }
 
     @Test func chartColorWrapsAround() {
-        #expect(Theme.chartColor(forRank: 13) == Theme.chartColor(forRank: 1))
-        #expect(Theme.chartColor(forRank: 14) == Theme.chartColor(forRank: 2))
-    }
-
-    @Test func chartColorLargeRank() {
-        #expect(Theme.chartColor(forRank: 25) == Theme.chartColor(forRank: 1))
-    }
-
-    @Test func chartColorForIndexMatchesRank() {
-        #expect(Theme.chartColor(forIndex: 0) == Theme.chartColor(forRank: 1))
-        #expect(Theme.chartColor(forIndex: 11) == Theme.chartColor(forRank: 12))
         #expect(Theme.chartColor(forIndex: 12) == Theme.chartColor(forIndex: 0))
+        #expect(Theme.chartColor(forIndex: 13) == Theme.chartColor(forIndex: 1))
+        #expect(Theme.chartColor(forIndex: 24) == Theme.chartColor(forIndex: 0))
     }
 }

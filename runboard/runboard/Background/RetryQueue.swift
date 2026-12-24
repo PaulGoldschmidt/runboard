@@ -6,7 +6,8 @@
 import Foundation
 import os
 
-struct PendingUpload: Codable, Identifiable {
+/// Nonisolated: encoded and decoded inside the RetryQueue actor.
+nonisolated struct PendingUpload: Codable, Identifiable {
     let id: UUID
     let createdAt: Date
     let vo2Max: Double?
@@ -74,7 +75,7 @@ actor RetryQueue {
 }
 
 private extension JSONEncoder {
-    static let iso8601: JSONEncoder = {
+    nonisolated static let iso8601: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         return encoder
@@ -82,7 +83,7 @@ private extension JSONEncoder {
 }
 
 private extension JSONDecoder {
-    static let iso8601: JSONDecoder = {
+    nonisolated static let iso8601: JSONDecoder = {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder

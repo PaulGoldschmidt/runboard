@@ -7,6 +7,20 @@
 
 import Foundation
 
+/// This device found it is no longer on a board it had joined.
+nonisolated struct RemovalNotice: Codable, Equatable, Sendable {
+    enum Reason: String, Codable, Sendable {
+        /// The board no longer lists this member: its creator removed them.
+        case removedByCreator
+        /// The board record itself is gone.
+        case boardDeleted
+    }
+
+    let boardCode: String
+    let reason: Reason
+    let date: Date
+}
+
 enum SharedDataStore {
     nonisolated static let suiteName = "group.p3g3.runboard"
     nonisolated static let cloudKitContainerID = "iCloud.p3g3.runboard"
@@ -19,6 +33,7 @@ enum SharedDataStore {
         static let displayName = "displayName"
         static let cachedMembers = "cachedMembers"
         static let hkAnchorPrefix = "hkAnchor."
+        static let removalNotice = "removalNotice"
     }
 
     static var boardCode: String? {
@@ -36,18 +51,32 @@ enum SharedDataStore {
         set { defaults.set(newValue, forKey: Keys.displayName) }
     }
 
+    /// Set when this device was dropped from its board; cleared once seen
+    /// or when the user creates, joins or leaves a board.
+    static var removalNotice: RemovalNotice? {
+        get { decoded(RemovalNotice.self, forKey: Keys.removalNotice) }
+        set { store(newValue, forKey: Keys.removalNotice) }
+    }
+
     static func cacheMembers(_ members: [BoardMember]) {
-        if let data = try? JSONEncoder().encode(members) {
-            defaults.set(data, forKey: Keys.cachedMembers)
-        }
+        store(members, forKey: Keys.cachedMembers)
     }
 
     static func loadCachedMembers() -> [BoardMember] {
-        guard let data = defaults.data(forKey: Keys.cachedMembers),
-              let members = try? JSONDecoder().decode([BoardMember].self, from: data) else {
-            return []
+        (decoded([BoardMember].self, forKey: Keys.cachedMembers) ?? []).deduplicatedByNameAndStats()
+    }
+
+    /// JSON in the shared defaults; nil removes the key.
+    private static func store<Value: Encodable>(_ value: Value?, forKey key: String) {
+        if let value, let data = try? JSONEncoder().encode(value) {
+            defaults.set(data, forKey: key)
+        } else if value == nil {
+            defaults.removeObject(forKey: key)
         }
-        return members.deduplicatedByNameAndStats()
+    }
+
+    private static func decoded<Value: Decodable>(_ type: Value.Type, forKey key: String) -> Value? {
+        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(type, from: $0) }
     }
 
     static func clearCache() {

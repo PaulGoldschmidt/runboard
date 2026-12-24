@@ -9,50 +9,120 @@ import SwiftUI
 
 struct DashboardView: View {
     @Environment(AppState.self) private var appState
-    @State private var selectedStat: StatType = .weeklyKm
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    // Everything that must survive a layout change (folding or unfolding
+    // iPhone Duo, rotating, resizing in Split View) lives here, above the
+    // layout switch. Scene storage also keeps the stat across relaunches.
+    @SceneStorage("dashboard.selectedStat") private var selectedStat: StatType = .weeklyKm
     @State private var showBoardSettings = false
 
     var body: some View {
-        let sorted = sortedMembers
+        let allMembers = appState.cloudKit.members
+        let ranked = allMembers.activeMembers().ranked(by: selectedStat)
+        let colors = Theme.memberColors(for: allMembers)
+        let showsChart = StatsGraphView.hasData(members: ranked.map(\.member), statType: selectedStat)
+
         ZStack {
             Color.black.ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                headerView
-                statToggle
-                if sorted.count >= 2 && sorted.contains(where: { $0.statsHistory.count >= 2 }) {
-                    StatsGraphView(members: sorted, statType: selectedStat, memberColors: memberColors)
+            switch ScreenLayout(horizontal: horizontalSizeClass, vertical: verticalSizeClass) {
+            case .stacked:
+                VStack(spacing: 0) {
+                    topSection
+                    if showsChart {
+                        chartSection(ranked, colors: colors)
+                    }
+                    ScrollView {
+                        leaderboardSection(ranked, colors: colors)
+                    }
+                    .refreshable { await appState.refresh(force: true) }
                 }
-                leaderboardList(sorted)
+
+            case .scrolling:
+                // Landscape on a phone: too short to pin anything, so the
+                // header, chart and list scroll together in one column.
+                ScrollView {
+                    VStack(spacing: 0) {
+                        topSection
+                        if showsChart {
+                            chartSection(ranked, colors: colors)
+                        }
+                        leaderboardSection(ranked, colors: colors)
+                    }
+                    .readableWidth()
+                }
+                .refreshable { await appState.refresh(force: true) }
+
+            case .split:
+                TwoPaneLayout {
+                    VStack(spacing: 0) {
+                        topSection
+                            .readableWidth()
+                        ScrollView {
+                            leaderboardSection(ranked, colors: colors)
+                                .readableWidth()
+                        }
+                        .refreshable { await appState.refresh(force: true) }
+                    }
+                } secondary: {
+                    insightsPane(ranked, colors: colors, showsChart: showsChart)
+                }
             }
         }
         .preferredColorScheme(.dark)
         .task {
-            await appState.refreshAndSync()
+            await appState.refresh(force: true)
         }
-        .refreshable {
-            await appState.refreshAndSync()
-        }
+        .refreshingOnActivation(appState)
         .sheet(isPresented: $showBoardSettings) {
-            boardSettingsSheet
+            BoardSettingsView()
         }
+    }
+
+    // MARK: - Sections
+
+    /// Header, sync status and stat toggle.
+    private var topSection: some View {
+        VStack(spacing: 0) {
+            header
+            statusBanner
+            statToggle
+                .padding(.horizontal, 20)
+                .padding(.bottom, 16)
+        }
+    }
+
+    private func chartSection(_ ranked: [RankedMember], colors: [String: Color]) -> some View {
+        StatsGraphView(members: ranked.map(\.member), statType: selectedStat, memberColors: colors, chartHeight: 200)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 12)
+    }
+
+    private func leaderboardSection(_ ranked: [RankedMember], colors: [String: Color]) -> some View {
+        leaderboard(ranked, colors: colors)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 20)
     }
 
     // MARK: - Header
 
-    private var headerView: some View {
-        HStack {
+    private var header: some View {
+        HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("RUNBOARD")
                     .font(Theme.title)
                     .foregroundStyle(Theme.accent)
                     .tracking(4)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                    .accessibilityAddTraits(.isHeader)
 
                 if let code = appState.cloudKit.currentBoardCode {
                     Text(code)
-                        .font(Theme.caption)
-                        .foregroundStyle(Theme.dimText)
-                        .tracking(2)
+                        .sectionLabelStyle()
+                        .accessibilityLabel(BoardCode.spokenLabel(code))
                 }
             }
 
@@ -62,13 +132,31 @@ struct DashboardView: View {
                 showBoardSettings = true
             } label: {
                 Image(systemName: "gearshape.fill")
-                    .font(.system(size: 20))
+                    .font(.title3)
                     .foregroundStyle(Theme.dimText)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel("Board settings")
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 16)
-        .padding(.bottom, 12)
+        .padding(.leading, 20)
+        .padding(.trailing, 8)
+        .padding(.top, 12)
+        .padding(.bottom, 8)
+    }
+
+    @ViewBuilder
+    private var statusBanner: some View {
+        if let message = appState.cloudKit.errorMessage {
+            Text(message.uppercased())
+                .font(Theme.font(12))
+                .foregroundStyle(Color.orange.opacity(0.9))
+                .tracking(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 8)
+                .transition(.opacity)
+        }
     }
 
     // MARK: - Stat Toggle
@@ -76,6 +164,7 @@ struct DashboardView: View {
     private var statToggle: some View {
         HStack(spacing: 2) {
             ForEach(StatType.allCases, id: \.self) { stat in
+                let isSelected = selectedStat == stat
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         selectedStat = stat
@@ -84,109 +173,192 @@ struct DashboardView: View {
                     Text(stat.rawValue)
                         .font(Theme.caption)
                         .tracking(1)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .background(selectedStat == stat ? Theme.accent.opacity(0.15) : .clear)
-                        .foregroundStyle(selectedStat == stat ? Theme.accent : Theme.dimText)
+                        .background(isSelected ? Theme.accent.opacity(0.15) : .clear)
+                        .foregroundStyle(isSelected ? Theme.accent : Theme.dimText)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .background(Theme.cardBackground)
         .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Theme.cardBorder, lineWidth: 1)
-        )
-        .padding(.horizontal, 20)
-        .padding(.bottom, 16)
+        .cardStyle(cornerRadius: 10)
     }
 
     // MARK: - Leaderboard
 
-    private var sortedMembers: [BoardMember] {
-        let members = appState.cloudKit.members.activeMembers()
-        switch selectedStat {
-        case .weeklyKm:
-            return members.sorted { $0.currentWeekKilometers() > $1.currentWeekKilometers() }
-        case .vo2Max:
-            return members.sorted { ($0.vo2Max ?? -1) > ($1.vo2Max ?? -1) }
-        }
-    }
-
-    // Colors are assigned over the full member list in join order, so a member
-    // keeps their color when ranks change or inactive members are hidden.
-    private var memberColors: [String: Color] {
-        let stableOrder = appState.cloudKit.members.sorted {
-            ($0.joinedDate ?? .distantPast, $0.id) < ($1.joinedDate ?? .distantPast, $1.id)
-        }
-        var colors: [String: Color] = [:]
-        for (index, member) in stableOrder.enumerated() {
-            colors[member.id] = Theme.chartColor(forIndex: index)
-        }
-        return colors
-    }
-
-    private func leaderboardList(_ sorted: [BoardMember]) -> some View {
-        ScrollView {
-            if !appState.cloudKit.hasFetched && appState.cloudKit.members.isEmpty {
-                VStack(spacing: 12) {
-                    ProgressView()
-                        .tint(Theme.accent)
-                    Text("LOADING...")
-                        .font(Theme.caption)
-                        .foregroundStyle(Theme.dimText)
-                        .tracking(2)
+    @ViewBuilder
+    private func leaderboard(_ ranked: [RankedMember], colors: [String: Color]) -> some View {
+        if !appState.cloudKit.hasFetched && appState.cloudKit.members.isEmpty {
+            VStack(spacing: 12) {
+                ProgressView()
+                    .tint(Theme.accent)
+                Text("LOADING...")
+                    .sectionLabelStyle()
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 60)
+        } else if ranked.isEmpty {
+            VStack(spacing: 12) {
+                Text("NO MEMBERS YET")
+                    .font(Theme.body)
+                    .foregroundStyle(Theme.dimText)
+                    .tracking(2)
+                Text("Share your board code\nto invite friends")
+                    .font(Theme.caption)
+                    .foregroundStyle(Theme.dimText)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 60)
+        } else {
+            LazyVStack(spacing: 10) {
+                ForEach(ranked) { entry in
+                    MemberCard(entry: entry, stat: selectedStat, rankColor: colors[entry.id] ?? Theme.dimText)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.top, 60)
-            } else if sorted.isEmpty {
-                VStack(spacing: 12) {
-                    Text("NO MEMBERS YET")
-                        .font(Theme.body)
-                        .foregroundStyle(Theme.dimText)
-                        .tracking(2)
-                    Text("Share your board code\nto invite friends")
-                        .font(Theme.caption)
-                        .foregroundStyle(Theme.dimText)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.top, 60)
-            } else {
-                LazyVStack(spacing: 10) {
-                    ForEach(Array(sorted.enumerated()), id: \.element.id) { index, member in
-                        memberCard(rank: index + 1, member: member)
-                    }
-                }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 20)
             }
         }
     }
 
-    // MARK: - Member Card
+    // MARK: - Insights Pane (two-pane layout)
 
-    private func memberCard(rank: Int, member: BoardMember) -> some View {
-        HStack(spacing: 14) {
-            // Rank
-            Text("\(rank)")
+    private func insightsPane(_ ranked: [RankedMember], colors: [String: Color], showsChart: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("HISTORY")
+                .sectionLabelStyle()
+                .accessibilityAddTraits(.isHeader)
+
+            if showsChart {
+                StatsGraphView(members: ranked.map(\.member), statType: selectedStat, memberColors: colors)
+            } else {
+                Text("Weekly history shows up here\nonce runs from two weeks are in.")
+                    .font(Theme.caption)
+                    .foregroundStyle(Theme.dimText)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .cardStyle()
+            }
+
+            boardSummary(ranked)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 20)
+        .padding(.bottom, 16)
+    }
+
+    private func boardSummary(_ ranked: [RankedMember]) -> some View {
+        let weekTotal = ranked.reduce(0) { total, entry in
+            // The weekly-km ranking already holds this value.
+            total + (selectedStat == .weeklyKm ? entry.value ?? 0 : entry.member.currentWeekKilometers())
+        }
+        let weekTotalText = StatType.weeklyKm.formatted(weekTotal)
+        return HStack(alignment: .center, spacing: 20) {
+            if let code = appState.cloudKit.currentBoardCode {
+                summaryValue(label: "BOARD CODE", value: code, accent: true)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(BoardCode.spokenLabel(code))
+            }
+            summaryValue(label: "RUNNERS", value: "\(ranked.count)")
+            summaryValue(label: "BOARD KM", value: weekTotalText)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Board total this week, \(weekTotalText) kilometers")
+
+            Spacer(minLength: 0)
+
+            if let code = appState.cloudKit.currentBoardCode {
+                ShareLink(item: BoardCode.shareText(code)) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.title3)
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
+                        .cardStyle(cornerRadius: 10)
+                }
+                .accessibilityLabel("Share board code")
+            }
+        }
+        .padding(16)
+        .cardStyle()
+    }
+
+    private func summaryValue(label: String, value: String, accent: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(Theme.font(10))
+                .foregroundStyle(Theme.dimText)
+                .tracking(1)
+            Text(value)
                 .font(Theme.headline)
-                .foregroundStyle(Theme.chartColor(forRank: rank))
-                .frame(width: 32)
+                .foregroundStyle(accent ? Theme.accent : .white)
+                .tracking(accent ? 3 : 0)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+        }
+    }
+}
 
-            // Name
+// MARK: - Refresh on return
+
+private struct RefreshOnActivation: ViewModifier {
+    let appState: AppState
+    // Read here, not in DashboardView, so scene phase changes (app switcher,
+    // Control Center) don't re-render the dashboard and its chart.
+    @Environment(\.scenePhase) private var scenePhase
+
+    func body(content: Content) -> some View {
+        content.onChange(of: scenePhase) { _, phase in
+            // Coming back to the app (also across the Monday rollover) shows a
+            // current board without a manual pull-to-refresh.
+            guard phase == .active else { return }
+            Task { await appState.refresh() }
+        }
+    }
+}
+
+private extension View {
+    func refreshingOnActivation(_ appState: AppState) -> some View {
+        modifier(RefreshOnActivation(appState: appState))
+    }
+}
+
+// MARK: - Member Card
+
+private struct MemberCard: View {
+    let entry: RankedMember
+    let stat: StatType
+    /// The member's chart colour, so the rank matches their line and legend.
+    let rankColor: Color
+
+    @ScaledMetric(relativeTo: .title2) private var rankWidth: CGFloat = 32
+    @ScaledMetric(relativeTo: .body) private var trophyHeight: CGFloat = 20
+
+    private var member: BoardMember { entry.member }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Text("\(entry.rank)")
+                .font(Theme.headline)
+                .foregroundStyle(rankColor)
+                .lineLimit(1)
+                .fixedSize()
+                .frame(minWidth: rankWidth)
+
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     Text(member.displayName.uppercased())
                         .font(Theme.body)
                         .foregroundStyle(.white)
                         .tracking(1)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
 
-                    if rank == 1 {
+                    if entry.isLeader {
                         Image("Trophy")
                             .resizable()
                             .scaledToFit()
-                            .frame(height: 20)
+                            .frame(height: trophyHeight)
                     }
                 }
 
@@ -197,232 +369,29 @@ struct DashboardView: View {
                         .tracking(2)
                 }
             }
+            .layoutPriority(1)
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            // Stat value
             VStack(alignment: .trailing, spacing: 2) {
-                switch selectedStat {
-                case .weeklyKm:
-                    Text(String(format: "%.1f", member.currentWeekKilometers()))
-                        .font(Theme.headline)
-                        .foregroundStyle(.white)
-                    Text("KM")
-                        .font(Theme.font(12))
-                        .foregroundStyle(Theme.dimText)
-                        .tracking(2)
-                case .vo2Max:
-                    if let vo2 = member.vo2Max {
-                        Text(String(format: "%.1f", vo2))
-                            .font(Theme.headline)
-                            .foregroundStyle(.white)
-                        Text("ML/KG/MIN")
-                            .font(Theme.font(12))
-                            .foregroundStyle(Theme.dimText)
-                            .tracking(1)
-                    } else {
-                        Text("---")
-                            .font(Theme.headline)
-                            .foregroundStyle(Theme.dimText)
-                        Text("NO DATA")
-                            .font(Theme.font(12))
-                            .foregroundStyle(Theme.dimText)
-                            .tracking(1)
-                    }
-                }
+                Text(stat.formatted(entry.value))
+                    .font(Theme.headline)
+                    .foregroundStyle(entry.value == nil ? Theme.dimText : .white)
+                    .lineLimit(1)
+                Text(entry.value == nil ? "NO DATA" : stat.unitLabel)
+                    .font(Theme.font(12))
+                    .foregroundStyle(Theme.dimText)
+                    .tracking(1)
+                    .lineLimit(1)
             }
         }
         .padding(16)
-        .background(Theme.cardBackground)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(member.isCurrentUser ? Theme.accent.opacity(0.4) : Theme.cardBorder, lineWidth: member.isCurrentUser ? 1.5 : 1)
+        .cardStyle(
+            border: member.isCurrentUser ? Theme.accent.opacity(0.4) : Theme.cardBorder,
+            lineWidth: member.isCurrentUser ? 1.5 : 1
         )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-    }
-
-
-    // MARK: - Board Settings Sheet
-
-    private var boardSettingsSheet: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-
-            VStack(spacing: 24) {
-                HStack {
-                    Text("BOARD SETTINGS")
-                        .font(Theme.headline)
-                        .foregroundStyle(.white)
-                        .tracking(2)
-                    Spacer()
-                    Button {
-                        showBoardSettings = false
-                    } label: {
-                        Image(systemName: "xmark")
-                            .foregroundStyle(Theme.dimText)
-                    }
-                }
-
-                if let code = appState.cloudKit.currentBoardCode {
-                    VStack(spacing: 8) {
-                        Text("BOARD CODE")
-                            .font(Theme.caption)
-                            .foregroundStyle(Theme.dimText)
-                            .tracking(2)
-
-                        Text(code)
-                            .font(Theme.font(40))
-                            .foregroundStyle(Theme.accent)
-                            .tracking(6)
-
-                        ShareLink(item: "Join my Runboard! Code: \(code)") {
-                            Text("SHARE CODE")
-                                .font(Theme.caption)
-                                .tracking(2)
-                                .padding(.horizontal, 20)
-                                .padding(.vertical, 10)
-                                .background(Theme.cardBackground)
-                                .foregroundStyle(.white)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .stroke(Theme.cardBorder, lineWidth: 1)
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                    .padding(.vertical, 20)
-                }
-
-                if appState.cloudKit.boardCreatorName != nil || appState.cloudKit.boardCreatedDate != nil {
-                    VStack(spacing: 6) {
-                        if let creator = appState.cloudKit.boardCreatorName {
-                            HStack(spacing: 6) {
-                                Text("CREATED BY")
-                                    .font(Theme.caption)
-                                    .foregroundStyle(Theme.dimText)
-                                    .tracking(1)
-                                Text(creator.uppercased())
-                                    .font(Theme.caption)
-                                    .foregroundStyle(.white)
-                                    .tracking(1)
-                            }
-                        }
-                        if let date = appState.cloudKit.boardCreatedDate {
-                            HStack(spacing: 6) {
-                                Text("ON")
-                                    .font(Theme.caption)
-                                    .foregroundStyle(Theme.dimText)
-                                    .tracking(1)
-                                Text(date.formatted(date: .abbreviated, time: .omitted).uppercased())
-                                    .font(Theme.caption)
-                                    .foregroundStyle(.white)
-                                    .tracking(1)
-                            }
-                        }
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity)
-                    .background(Theme.cardBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-
-                VStack(spacing: 8) {
-                    Text("MEMBERS")
-                        .font(Theme.caption)
-                        .foregroundStyle(Theme.dimText)
-                        .tracking(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    List {
-                        ForEach(appState.cloudKit.members) { member in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(member.displayName.uppercased())
-                                        .font(Theme.body)
-                                        .foregroundStyle(.white)
-                                        .tracking(1)
-                                    if let joined = member.joinedDate {
-                                        Text("JOINED \(joined.formatted(date: .abbreviated, time: .omitted).uppercased())")
-                                            .font(Theme.font(12))
-                                            .foregroundStyle(Theme.dimText)
-                                            .tracking(1)
-                                    }
-                                }
-                                Spacer()
-                                if member.isCurrentUser {
-                                    Text("YOU")
-                                        .font(Theme.font(12))
-                                        .foregroundStyle(Theme.accent)
-                                        .tracking(2)
-                                }
-                            }
-                            .listRowBackground(Theme.cardBackground)
-                            .listRowSeparator(.hidden, edges: .top)
-                            .listRowSeparator(member.id == appState.cloudKit.members.last?.id ? .hidden : .visible, edges: .bottom)
-                            .listRowSeparatorTint(Theme.cardBorder)
-                            .swipeActions(edge: .trailing) {
-                                if appState.cloudKit.isCreator && !member.isCurrentUser {
-                                    Button(role: .destructive) {
-                                        Task { await appState.cloudKit.removeMember(member) }
-                                    } label: {
-                                        Label("Remove", systemImage: "trash")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
-                    .environment(\.defaultMinListRowHeight, 48)
-                    .frame(minHeight: CGFloat(appState.cloudKit.members.count) * 48)
-                }
-
-                Spacer()
-
-                if let healthStatus = healthStatusText {
-                    Text(healthStatus)
-                        .font(Theme.caption)
-                        .foregroundStyle(Theme.dimText)
-                        .multilineTextAlignment(.center)
-                }
-
-                Button {
-                    Task {
-                        await appState.cloudKit.leaveBoard()
-                        showBoardSettings = false
-                    }
-                } label: {
-                    Text("LEAVE BOARD")
-                        .font(Theme.body)
-                        .tracking(2)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(Color.red.opacity(0.15))
-                        .foregroundStyle(.red)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10)
-                                .stroke(Color.red.opacity(0.3), lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                }
-            }
-            .padding(24)
-        }
-        .presentationDetents([.large])
-        .preferredColorScheme(.dark)
-    }
-
-    private var healthStatusText: String? {
-        switch appState.healthKit.status {
-        case .unavailable:
-            return "HealthKit is not available on this device."
-        case .denied:
-            return "HealthKit access denied. Enable in Settings > Privacy > Health."
-        case .notDetermined:
-            return "HealthKit access not yet requested."
-        case .authorized:
-            return nil
-        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(entry.accessibilityLabel(stat: stat))
     }
 }
 

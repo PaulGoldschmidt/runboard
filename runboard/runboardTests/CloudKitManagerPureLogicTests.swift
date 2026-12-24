@@ -73,7 +73,7 @@ struct ApplyStatsUpdateTests {
     @Test func historyStillRecordsWeekWhenVo2IsNil() {
         let record = makeRecord(vo2Max: 50.0)
         CloudKitManager.applyStatsUpdate(to: record, vo2Max: nil, weeklyKilometers: 20.0, weekStart: CloudKitManager.currentWeekStart())
-        let history = [WeeklySnapshot].decodedHistory(fromJSON: record["statsHistory"] as? String)
+        let history = [WeeklySnapshot].decodedHistory(fromJSON: record[RecordField.statsHistory] as? String)
         #expect(history.count == 1)
         #expect(history[0].weeklyKilometers == 20.0)
     }
@@ -116,5 +116,34 @@ struct RetryReplayPolicyTests {
         let entries = [entry(week: sixHoursOff, km: 7)]
         let picked = BackgroundSyncCoordinator.newestCurrentWeekEntry(in: entries, currentWeek: thisWeek)
         #expect(picked?.weeklyKilometers == 7)
+    }
+}
+
+// MARK: - Save Conflict Detection Tests
+
+struct RecordErrorTests {
+
+    private let boardID = CKRecord.ID(recordName: "BOARD1")
+
+    private func partialFailure(_ itemErrors: [CKRecord.ID: CKError]) -> CKError {
+        CKError(.partialFailure, userInfo: [CKPartialErrorsByItemIDKey: itemErrors])
+    }
+
+    // saveWithMerge retries only on serverRecordChanged; CloudKit can report
+    // that conflict wrapped in a partial failure.
+    @Test func unwrapsTheRecordsErrorFromAPartialFailure() {
+        let error = CloudKitManager.recordError(partialFailure([boardID: CKError(.serverRecordChanged)]), for: boardID)
+        #expect((error as? CKError)?.code == .serverRecordChanged)
+    }
+
+    @Test func keepsPartialFailureThatDoesNotNameTheRecord() {
+        let other = CKRecord.ID(recordName: "OTHER")
+        let error = CloudKitManager.recordError(partialFailure([other: CKError(.serverRecordChanged)]), for: boardID)
+        #expect((error as? CKError)?.code == .partialFailure)
+    }
+
+    @Test func leavesDirectErrorsAlone() {
+        let error = CloudKitManager.recordError(CKError(.networkFailure), for: boardID)
+        #expect((error as? CKError)?.code == .networkFailure)
     }
 }

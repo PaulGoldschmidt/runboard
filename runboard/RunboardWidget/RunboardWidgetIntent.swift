@@ -23,43 +23,27 @@ enum WidgetStatType: String, AppEnum {
         ]
     }
 
-    var fullLabel: String {
+    var fullLabel: String { statType.rawValue }
+    var shortLabel: String { statType.shortLabel }
+    var unitLabel: String { statType.unitLabel }
+
+    /// The app-side stat this widget option ranks by.
+    var statType: StatType {
         switch self {
-        case .weeklyKm: return "WEEKLY KM"
-        case .vo2Max: return "VO2 MAX"
+        case .weeklyKm: return .weeklyKm
+        case .vo2Max: return .vo2Max
         }
     }
 
-    var shortLabel: String {
-        switch self {
-        case .weeklyKm: return "KM"
-        case .vo2Max: return "VO2"
-        }
-    }
-
-    var unitLabel: String {
-        switch self {
-        case .weeklyKm: return "KM"
-        case .vo2Max: return "ML/KG/MIN"
-        }
-    }
-
-    func formattedValue(for member: BoardMember, compact: Bool = false) -> String {
-        switch self {
-        case .weeklyKm:
-            return String(format: "%.1f", member.currentWeekKilometers())
-        case .vo2Max:
-            if let vo2 = member.vo2Max {
-                return String(format: compact ? "%.0f" : "%.1f", vo2)
-            }
-            return "---"
-        }
+    /// Locale-aware ("47,2" in German). The small widget drops VO2's decimal.
+    func formattedValue(_ value: Double?, compact: Bool = false) -> String {
+        statType.formatted(value, fractionDigits: compact && self == .vo2Max ? 0 : 1)
     }
 }
 
 struct RunboardWidgetIntent: WidgetConfigurationIntent {
-    static var title: LocalizedStringResource = "Runboard Leaderboard"
-    static var description: IntentDescription = "Shows your running leaderboard."
+    static let title: LocalizedStringResource = "Runboard Leaderboard"
+    static let description: IntentDescription = "Shows your running leaderboard."
 
     @Parameter(title: "Stat", default: .weeklyKm)
     var statType: WidgetStatType

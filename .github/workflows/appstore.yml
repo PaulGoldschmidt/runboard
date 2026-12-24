@@ -14,6 +14,9 @@ permissions:
 
 jobs:
   release:
+    # The shared pipeline submits any tag build for review, so "Run workflow"
+    # started on a tag would ship it. Only a pushed tag may do that.
+    if: github.event_name == 'push' || github.ref_type == 'branch'
     uses: PaulGoldschmidt/.github/.github/workflows/appstore.yml@main
     with:
       project: runboard/runboard.xcodeproj
