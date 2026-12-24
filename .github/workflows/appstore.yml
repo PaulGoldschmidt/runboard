@@ -1,6 +1,7 @@
 # "Run workflow" on the Actions page: unit tests, then upload an iOS build to TestFlight.
 # Push a tag vX.Y.Z (annotated tag message or GitHub Release text becomes "What's New"):
 # same build at that version, then submit it for App Store review.
+# The pipeline itself lives in PaulGoldschmidt/.github; this file sets the triggers and the app.
 name: App Store
 
 on:
@@ -11,120 +12,17 @@ on:
 permissions:
   contents: read
 
-env:
-  PROJECT: runboard/runboard.xcodeproj
-  SCHEME: runboard
-  UNIT_TESTS: runboardTests
-
 jobs:
-  build:
-    runs-on: macos-26
-    timeout-minutes: 60
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      build: ${{ steps.version.outputs.build }}
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Pick version and build number
-        id: version
-        run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            # TestFlight builds are the next patch after the highest release tag (highest pbxproj value before the first tag)
-            LATEST=$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/v##' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
-            [ -n "$LATEST" ] || LATEST=$(grep -oE 'MARKETING_VERSION = [0-9.]+' "$PROJECT/project.pbxproj" | cut -d' ' -f3 | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
-            VERSION=$(echo "$LATEST" | awk -F. '{print $1"."$2"."$3+1}')
-          fi
-          # UTC date.time (20261219.143552): unique and always increasing, so no App Store Connect lookup or locking
-          T=$(date -u +%Y%m%d%H%M%S)
-          BUILD="${T:0:8}.$((10#${T:8}))"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
-          echo "### $VERSION ($BUILD)" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Test
-        run: |
-          # any available iPhone: runner images change their preinstalled simulator models
-          UDID=$(xcrun simctl list devices available | grep iPhone | grep -oE '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}' | head -1)
-          [ -n "$UDID" ] || { xcrun simctl list devices available; exit 1; }
-          xcodebuild test -project "$PROJECT" -scheme "$SCHEME" -destination "platform=iOS Simulator,id=$UDID" -only-testing:"$UNIT_TESTS" -quiet \
-            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
-
-      # The archive needs a development identity; without a stored one Xcode mints a new certificate every run.
-      # Distribution signing is cloud-managed via the API key unless the .p12 also carries distribution identities.
-      - name: Signing setup
-        env:
-          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-          SIGNING_CERT_P12: ${{ secrets.SIGNING_CERT_P12 }}
-          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
-        run: |
-          echo "$ASC_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
-          echo "$SIGNING_CERT_P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
-          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
-          PW=$(openssl rand -hex 16)
-          security create-keychain -p "$PW" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "$PW" "$KEYCHAIN"
-          security import "$RUNNER_TEMP/signing.p12" -P "$SIGNING_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
-          security set-key-partition-list -S apple-tool:,apple: -k "$PW" "$KEYCHAIN" > /dev/null
-          security list-keychain -d user -s "$KEYCHAIN"
-
-      - name: Archive and upload
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          BUILD: ${{ steps.version.outputs.build }}
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-        run: |
-          cat > "$RUNNER_TEMP/ExportOptions.plist" <<'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>method</key><string>app-store-connect</string>
-            <key>destination</key><string>upload</string>
-            <key>teamID</key><string>7BU39J4HMU</string>
-            <key>manageAppVersionAndBuildNumber</key><false/>
-          </dict>
-          </plist>
-          EOF
-          AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
-          xcodebuild archive -project "$PROJECT" -scheme "$SCHEME" -destination "generic/platform=iOS" -archivePath "$RUNNER_TEMP/app.xcarchive" -quiet \
-            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" "${AUTH[@]}"
-          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/app.xcarchive" -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
-            -exportPath "$RUNNER_TEMP/export" "${AUTH[@]}"
-
-  # Linux on purpose: this job mostly waits for Apple to process the build, and macOS minutes cost more.
-  submit:
-    needs: build
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "3.4"
-      - run: gem install fastlane --no-document
-      - name: Submit for review
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.build.outputs.version }}
-          BUILD: ${{ needs.build.outputs.build }}
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-        run: |
-          # What's New: GitHub Release text, else the annotated tag message (Fastfile has a generic fallback)
-          RELEASE_NOTES=$(gh release view "$GITHUB_REF_NAME" --json body -q .body 2>/dev/null || true)
-          if [ -z "$RELEASE_NOTES" ]; then
-            # checkout leaves only a lightweight copy of the tag; fetch the real one to read its message
-            git fetch -q --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
-            if [ "$(git cat-file -t "$GITHUB_REF_NAME")" = tag ]; then
-              RELEASE_NOTES=$(git cat-file tag "$GITHUB_REF_NAME" | sed -e '1,/^$/d' -e '/^-----BEGIN .*SIGNATURE-----/,$d')
-            fi
-          fi
-          export RELEASE_NOTES
-          fastlane submit
+  release:
+    uses: PaulGoldschmidt/.github/.github/workflows/appstore.yml@main
+    with:
+      project: runboard/runboard.xcodeproj
+      app-id: p3g3.runboard
+      targets: runboard iOS
+      unit-tests: runboardTests
+    secrets:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+      SIGNING_CERT_P12: ${{ secrets.SIGNING_CERT_P12 }}
+      SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}

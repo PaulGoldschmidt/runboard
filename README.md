@@ -85,8 +85,9 @@ The CloudKit container ID is `iCloud.p3g3.runboard` and the App Group is `group.
 
 ## Releasing
 
-GitHub Actions (`.github/workflows/appstore.yml`) owns versions and build
-numbers; the values in the Xcode project are only what local builds show.
+GitHub Actions (`.github/workflows/appstore.yml`, which calls the shared
+pipeline in [PaulGoldschmidt/.github](https://github.com/PaulGoldschmidt/.github)) owns versions
+and build numbers; the values in the Xcode project are only what local builds show.
 
 - TestFlight: "Run workflow" on the App Store workflow in the Actions tab (or
   `gh workflow run appstore.yml`) runs the unit tests and uploads a build,
